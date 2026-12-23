@@ -86,7 +86,7 @@ jobs:
     - name: Compile Windows application resources
       shell: pwsh
       run: |
-        $resourceOutput = Join-Path $env:GITHUB_WORKSPACE ".build\windows-resources\CodexBridgeWindowsApp.res"
+        $resourceOutput = Join-Path $env:GITHUB_WORKSPACE "upstream\.build\windows-resources\CodexBridgeWindowsApp.res"
         & "$env:GITHUB_WORKSPACE\upstream\Scripts\compile-windows-resources.ps1" -OutputPath $resourceOutput
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         Add-Content $env:GITHUB_ENV "CODEX_BRIDGE_WINDOWS_RESOURCE=$resourceOutput"
