@@ -1,0 +1,1023 @@
+diff --git a/Packages/BridgeCore/Package.swift b/Packages/BridgeCore/Package.swift
+index 872b06b..1413226 100644
+--- a/Packages/BridgeCore/Package.swift
++++ b/Packages/BridgeCore/Package.swift
+@@ -466,6 +466,7 @@ let package = Package(
+         "BridgeSkills",
+         "BridgeTunnel",
+         .product(name: "Crypto", package: "swift-crypto"),
++        .product(name: "Logging", package: "swift-log"),
+       ]
+     ),
+     .target(
+@@ -506,6 +507,10 @@ let package = Package(
+         )
+       ]
+     ),
++    .testTarget(
++      name: "BridgeVolumeRootRegressionTests",
++      dependencies: ["BridgeAgentCore", "BridgeSecurity", "BridgeServiceCore", "BridgeDomain", "BridgeServiceHost"]
++    ),
+     
+   ] + macOSOnlyTargets + linuxOnlyTargets
+ )
+diff --git a/Packages/BridgeCore/Sources/BridgeDirectCommand/DirectPathSemantics.swift b/Packages/BridgeCore/Sources/BridgeDirectCommand/DirectPathSemantics.swift
+index a3ab1b7..d3e405b 100644
+--- a/Packages/BridgeCore/Sources/BridgeDirectCommand/DirectPathSemantics.swift
++++ b/Packages/BridgeCore/Sources/BridgeDirectCommand/DirectPathSemantics.swift
+@@ -90,6 +90,11 @@ enum DirectPathSemantics {
+       guard let lexical = AgentPathSemantics.canonicalPath(path, style: .windows) else {
+         return nil
+       }
++      if let driveRoot = RegisteredRoot.canonicalWindowsDriveRoot(lexical) {
++        return try? RegisteredRoot(
++          capturing: URL(fileURLWithPath: driveRoot, isDirectory: true)
++        ).canonicalPath
++      }
+       let resolved = URL(fileURLWithPath: lexical).resolvingSymlinksInPath().path
+       return AgentPathSemantics.canonicalPath(resolved, style: .windows) ?? lexical
+     #else
+@@ -111,7 +116,8 @@ enum DirectPathSemantics {
+     guard !child.isEmpty else { return nil }
+     #if os(Windows)
+       let separator = "\\"
+-      let base = parent.hasSuffix(separator) ? parent : parent + separator
++      let nativeParent = parent.replacingOccurrences(of: "/", with: separator)
++      let base = nativeParent.hasSuffix(separator) ? nativeParent : nativeParent + separator
+       return base + child.replacingOccurrences(of: "/", with: separator)
+     #else
+       return URL(fileURLWithPath: parent, isDirectory: true)
+diff --git a/Packages/BridgeCore/Sources/BridgeSecurity/RegisteredRoot.swift b/Packages/BridgeCore/Sources/BridgeSecurity/RegisteredRoot.swift
+index e6aa432..554df96 100644
+--- a/Packages/BridgeCore/Sources/BridgeSecurity/RegisteredRoot.swift
++++ b/Packages/BridgeCore/Sources/BridgeSecurity/RegisteredRoot.swift
+@@ -20,8 +20,48 @@ public struct RegisteredRoot: Codable, Equatable, Sendable {
+   public let canonicalPath: String
+   public let identity: FileSystemIdentity
+ 
+-  public init(capturing url: URL) throws {
+-    let canonical = url.standardizedFileURL.resolvingSymlinksInPath()
++  /// Exact, absolute drive roots only. A bare drive letter is drive-relative on Windows.
++  public static func canonicalWindowsDriveRoot(_ path: String) -> String? {
++    let bytes = Array(path.utf8)
++    guard bytes.count == 3, bytes[1] == 58, bytes[2] == 47 || bytes[2] == 92 else {
++      return nil
++    }
++    let letter = bytes[0]
++    guard (65...90).contains(letter) || (97...122).contains(letter) else { return nil }
++    let upper = (97...122).contains(letter) ? letter - 32 : letter
++    return String(decoding: [upper, 58, 47], as: UTF8.self)
++  }
++
++  public init(
++    capturing url: URL,
++    onRegistrationPhase: @Sendable (String) -> Void = { _ in }
++  ) throws {
++    #if os(Windows)
++      // Swift Foundation 6.3.3 path standardization can discard the final separator
++      // of a drive root, turning D:/ into the drive-relative D:. Preserve the root
++      // only after verifying its actual DOS path and filesystem identity on one handle.
++      if let driveRoot = Self.canonicalWindowsDriveRoot(url.path) {
++        guard url.isFileURL, url.host == nil || url.host == "" || url.host == "localhost" else {
++          throw PathSecurityError.pathEscapeBlocked
++        }
++        onRegistrationPhase("root.windows_volume_handle")
++        let rootIdentity = try Self.readWindowsDriveRootIdentity(driveRoot)
++        canonicalPath = driveRoot
++        identity = rootIdentity
++        return
++      }
++    #endif
++    onRegistrationPhase("root.standardize")
++    let standardized = url.standardizedFileURL
++    onRegistrationPhase("root.resolve_links")
++    let canonical = standardized.resolvingSymlinksInPath()
++    #if os(Windows)
++      // A non-root selection must not silently become an entire drive grant.
++      if Self.canonicalWindowsDriveRoot(canonical.path) != nil {
++        throw PathSecurityError.pathEscapeBlocked
++      }
++    #endif
++    onRegistrationPhase("root.directory_check")
+     var isDirectory: ObjCBool = false
+     guard FileManager.default.fileExists(atPath: canonical.path, isDirectory: &isDirectory),
+       isDirectory.boolValue
+@@ -30,10 +70,19 @@ public struct RegisteredRoot: Codable, Equatable, Sendable {
+     }
+ 
+     canonicalPath = canonical.path
++    onRegistrationPhase("root.filesystem_identity")
+     identity = try Self.readIdentity(atPath: canonical.path)
+   }
+ 
+   public func validateCurrentIdentity() throws {
++    #if os(Windows)
++      if let driveRoot = Self.canonicalWindowsDriveRoot(canonicalPath) {
++        guard try Self.readWindowsDriveRootIdentity(driveRoot) == identity else {
++          throw PathSecurityError.rootIdentityChanged
++        }
++        return
++      }
++    #endif
+     guard FileManager.default.fileExists(atPath: canonicalPath) else {
+       throw PathSecurityError.rootUnavailable
+     }
+@@ -42,6 +91,56 @@ public struct RegisteredRoot: Codable, Equatable, Sendable {
+     }
+   }
+ 
++  #if os(Windows)
++    /// Fail closed on aliases, SUBST paths targeting a subdirectory, reparse points,
++    /// wrong drives, or an unavailable final path. No on-disk state is modified.
++    private static func readWindowsDriveRootIdentity(_ root: String) throws -> FileSystemIdentity {
++      guard let root = canonicalWindowsDriveRoot(root) else {
++        throw PathSecurityError.rootUnavailable
++      }
++      let native = root.replacingOccurrences(of: "/", with: "\\")
++      let handle = native.withCString(encodedAs: UTF16.self) { wide in
++        CreateFileW(
++          wide, DWORD(GENERIC_READ),
++          DWORD(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE),
++          nil, DWORD(OPEN_EXISTING), DWORD(FILE_FLAG_BACKUP_SEMANTICS), nil
++        )
++      }
++      guard let handle, handle != INVALID_HANDLE_VALUE else {
++        throw PathSecurityError.readFailed(Int32(GetLastError()))
++      }
++      defer { _ = CloseHandle(handle) }
++
++      var info = BY_HANDLE_FILE_INFORMATION()
++      guard GetFileInformationByHandle(handle, &info) else {
++        throw PathSecurityError.readFailed(Int32(GetLastError()))
++      }
++      guard info.dwFileAttributes & DWORD(FILE_ATTRIBUTE_DIRECTORY) != 0,
++        info.dwFileAttributes & DWORD(FILE_ATTRIBUTE_REPARSE_POINT) == 0
++      else { throw PathSecurityError.pathEscapeBlocked }
++
++      // Zero flags request normalized DOS path. Limit to the maximum Windows path;
++      // a larger or unavailable result cannot establish the requested root.
++      let capacity = 32_768
++      var buffer = [WCHAR](repeating: 0, count: capacity)
++      let length = buffer.withUnsafeMutableBufferPointer { pointer in
++        GetFinalPathNameByHandleW(handle, pointer.baseAddress, DWORD(capacity), DWORD(0))
++      }
++      guard length > 0 else { throw PathSecurityError.readFailed(Int32(GetLastError())) }
++      guard Int(length) < capacity else { throw PathSecurityError.pathEscapeBlocked }
++      let finalPath = String(decoding: buffer.prefix(Int(length)), as: UTF16.self)
++      let dosPrefix = "\\\\?\\"
++      let dosPath = finalPath.hasPrefix(dosPrefix) ? String(finalPath.dropFirst(dosPrefix.count)) : finalPath
++      guard canonicalWindowsDriveRoot(dosPath) == root else {
++        throw PathSecurityError.pathEscapeBlocked
++      }
++      return FileSystemIdentity(
++        device: UInt64(info.dwVolumeSerialNumber),
++        inode: (UInt64(info.nFileIndexHigh) << 32) | UInt64(info.nFileIndexLow)
++      )
++    }
++  #endif
++
+   static func readIdentity(atPath path: String) throws -> FileSystemIdentity {
+     #if os(Windows)
+       let handle = path.withCString(encodedAs: UTF16.self) { wide in
+diff --git a/Packages/BridgeCore/Sources/BridgeSecurity/WindowsSecureFile+PathValidation.swift b/Packages/BridgeCore/Sources/BridgeSecurity/WindowsSecureFile+PathValidation.swift
+index a90f17f..eefe7ef 100644
+--- a/Packages/BridgeCore/Sources/BridgeSecurity/WindowsSecureFile+PathValidation.swift
++++ b/Packages/BridgeCore/Sources/BridgeSecurity/WindowsSecureFile+PathValidation.swift
+@@ -16,7 +16,7 @@
+       var current = rootPath
+       let componentsToValidate = includingFinal ? components : Array(components.dropLast())
+       for (index, component) in componentsToValidate.enumerated() {
+-        current = current + "\\" + component
++        current = joinedPath(current, [component])
+         let handle = current.withCString(encodedAs: UTF16.self) { wide in
+           CreateFileW(
+             wide,
+@@ -56,7 +56,7 @@
+       }
+       var current = root.canonicalPath
+       for component in parents {
+-        current = current + "\\" + component
++        current = joinedPath(current, [component])
+         let attributes = current.withCString(encodedAs: UTF16.self) { wide in
+           GetFileAttributesW(wide)
+         }
+diff --git a/Packages/BridgeCore/Sources/BridgeSecurity/WindowsSecureFile.swift b/Packages/BridgeCore/Sources/BridgeSecurity/WindowsSecureFile.swift
+index 266d60a..f6a8dca 100644
+--- a/Packages/BridgeCore/Sources/BridgeSecurity/WindowsSecureFile.swift
++++ b/Packages/BridgeCore/Sources/BridgeSecurity/WindowsSecureFile.swift
+@@ -36,6 +36,14 @@
+       _ = CloseHandle(handle)
+     }
+ 
++    static func joinedPath(_ rootPath: String, _ components: [String]) -> String {
++      if let driveRoot = RegisteredRoot.canonicalWindowsDriveRoot(rootPath) {
++        let native = driveRoot.replacingOccurrences(of: "/", with: "\\")
++        return native + components.joined(separator: "\\")
++      }
++      return ([rootPath] + components).joined(separator: "\\")
++    }
++
+     /// Opens every path component in turn and rejects reparse points. The
+     /// final component is opened with `desiredAccess`/`creationDisposition`.
+     package static func openResolving(
+@@ -55,7 +63,7 @@
+         components: components,
+         includingFinal: finalExists
+       )
+-      let targetPath = ([rootPath] + components).joined(separator: "\\")
++      let targetPath = joinedPath(rootPath, components)
+       let handle = targetPath.withCString(encodedAs: UTF16.self) { wide in
+         CreateFileW(
+           wide,
+@@ -107,6 +115,10 @@
+     /// Re-validates that the registered root directory still resolves to the
+     /// recorded device/index identity before any traversal happens.
+     static func validateRootIdentity(root: RegisteredRoot) throws {
++      if RegisteredRoot.canonicalWindowsDriveRoot(root.canonicalPath) != nil {
++        try root.validateCurrentIdentity()
++        return
++      }
+       let handle = root.canonicalPath.withCString(encodedAs: UTF16.self) { wide in
+         CreateFileW(
+           wide,
+@@ -257,7 +269,7 @@
+       do {
+         try writeFile(handle, data: content)
+       } catch {
+-        let targetPath = ([root.canonicalPath] + components).joined(separator: "\\")
++        let targetPath = joinedPath(root.canonicalPath, components)
+         _ = targetPath.withCString(encodedAs: UTF16.self) { wide in
+           DeleteFileW(wide)
+         }
+@@ -277,8 +289,8 @@
+       guard let name = components.last else {
+         throw PathSecurityError.invalidRelativePath("empty path")
+       }
+-      let targetPath = ([root.canonicalPath] + components).joined(separator: "\\")
+-      let parentPath = ([root.canonicalPath] + parentComponents).joined(separator: "\\")
++      let targetPath = joinedPath(root.canonicalPath, components)
++      let parentPath = joinedPath(root.canonicalPath, parentComponents)
+ 
+       let (existing, _) = try readValidated(
+         root: root,
+@@ -292,7 +304,7 @@
+       }
+ 
+       let staging = ".codexbridge.staging.\(UUID().uuidString.lowercased())"
+-      let stagingPath = parentPath + "\\" + staging
++      let stagingPath = joinedPath(parentPath, [staging])
+       try createExclusive(
+         root: root,
+         components: parentComponents + [staging],
+@@ -326,7 +338,7 @@
+         components: components,
+         includingFinal: true
+       )
+-      let targetPath = ([root.canonicalPath] + components).joined(separator: "\\")
++      let targetPath = joinedPath(root.canonicalPath, components)
+       let deleted = targetPath.withCString(encodedAs: UTF16.self) { wide in
+         DeleteFileW(wide)
+       }
+@@ -352,7 +364,7 @@
+         components: destinationComponents,
+         includingFinal: false
+       )
+-      let destinationPath = ([root.canonicalPath] + destinationComponents).joined(separator: "\\")
++      let destinationPath = joinedPath(root.canonicalPath, destinationComponents)
+       let destinationAttributes = destinationPath.withCString(encodedAs: UTF16.self) { wide in
+         GetFileAttributesW(wide)
+       }
+@@ -370,7 +382,7 @@
+           includingFinal: true
+         )
+       }
+-      let sourcePath = ([root.canonicalPath] + sourceComponents).joined(separator: "\\")
++      let sourcePath = joinedPath(root.canonicalPath, sourceComponents)
+       let (sourceHandle, sourceMetadata) = try openResolving(
+         rootPath: root.canonicalPath,
+         components: sourceComponents,
+@@ -407,7 +419,7 @@
+     static func createDirectoryValidated(root: RegisteredRoot, components: [String]) throws {
+       try validateRootIdentity(root: root)
+       try ensureParentDirectories(root: root, components: components, createMissing: false)
+-      let targetPath = ([root.canonicalPath] + components).joined(separator: "\\")
++      let targetPath = joinedPath(root.canonicalPath, components)
+       let created = targetPath.withCString(encodedAs: UTF16.self) { wide in
+         CreateDirectoryW(wide, nil)
+       }
+@@ -434,7 +446,7 @@
+         components: components,
+         includingFinal: true
+       )
+-      let targetPath = ([root.canonicalPath] + components).joined(separator: "\\")
++      let targetPath = joinedPath(root.canonicalPath, components)
+       guard directoryIsEmpty(targetPath) else {
+         throw PathSecurityError.writeFailed(Int32(ERROR_DIR_NOT_EMPTY))
+       }
+diff --git a/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication+DirectGitCommit.swift b/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication+DirectGitCommit.swift
+index 65ee636..0d87893 100644
+--- a/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication+DirectGitCommit.swift
++++ b/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication+DirectGitCommit.swift
+@@ -49,6 +49,12 @@ extension BridgeServiceApplication {
+     runner: DirectGitRunner
+   ) async throws -> MCPDirectGitCommitReceipt {
+     let root = project.root.canonicalPath
++    #if os(Windows)
++      // Reject unsupported volume-root writes before *any* Git subprocess/index staging.
++      guard RegisteredRoot.canonicalWindowsDriveRoot(root) == nil else {
++        throw DirectGitError.invalidArgument
++      }
++    #endif
+     let git = try DirectGitRunner.resolveGitPath()
+     let temporaryIndex = FileManager.default.temporaryDirectory
+       .appendingPathComponent("codex-bridge-git-index-\(UUID().uuidString)")
+@@ -289,6 +295,13 @@ extension BridgeServiceApplication {
+   }
+ 
+   private static func validateGitRelativePaths(_ paths: [String], root: String) throws {
++    #if os(Windows)
++      // Volume-root Direct Git is not part of this compatibility change. Do not
++      // authorize it using the legacy string-prefix path check.
++      guard RegisteredRoot.canonicalWindowsDriveRoot(root) == nil else {
++        throw DirectGitError.invalidArgument
++      }
++    #endif
+     let sensitive = SensitivePathPolicy()
+     for value in paths {
+       guard let relative = try? SecureRelativePath(value), sensitive.allows(relative) else {
+diff --git a/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication+DirectPath.swift b/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication+DirectPath.swift
+index b839197..d93c8e1 100644
+--- a/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication+DirectPath.swift
++++ b/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication+DirectPath.swift
+@@ -106,6 +106,11 @@ extension BridgeServiceApplication {
+   private static func resolvedDirectPath(_ path: String) -> String? {
+     guard let lexical = canonicalDirectPath(path) else { return nil }
+     #if os(Windows)
++      if let driveRoot = RegisteredRoot.canonicalWindowsDriveRoot(lexical) {
++        return try? RegisteredRoot(
++          capturing: URL(fileURLWithPath: driveRoot, isDirectory: true)
++        ).canonicalPath
++      }
+       let resolved = URL(fileURLWithPath: lexical).resolvingSymlinksInPath().path
+       return canonicalDirectPath(resolved) ?? lexical
+     #else
+@@ -116,7 +121,8 @@ extension BridgeServiceApplication {
+   private static func joinedDirectPath(_ root: String, _ relative: String) -> String? {
+     guard !relative.isEmpty else { return nil }
+     #if os(Windows)
+-      let base = root.hasSuffix("\\") ? root : root + "\\"
++      let nativeRoot = root.replacingOccurrences(of: "/", with: "\\")
++      let base = nativeRoot.hasSuffix("\\") ? nativeRoot : nativeRoot + "\\"
+       return base + relative.replacingOccurrences(of: "/", with: "\\")
+     #else
+       return URL(fileURLWithPath: root, isDirectory: true)
+diff --git a/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication+LocalOperations.swift b/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication+LocalOperations.swift
+index 425f1b4..fdfeb2b 100644
+--- a/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication+LocalOperations.swift
++++ b/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication+LocalOperations.swift
+@@ -70,13 +70,17 @@ extension BridgeServiceApplication {
+   public func serviceRegisterManagedProject(
+     name: String,
+     rootURL: URL,
+-    deadline: ContinuousClock.Instant
++    deadline: ContinuousClock.Instant,
++    onRegistrationPhase: @Sendable (String) -> Void = { _ in }
+   ) async throws -> MCPProjectDetail {
++    onRegistrationPhase("service.deadline")
+     try Self.checkDeadline(deadline)
+     let project = try await projects.register(
+       name: name,
+-      rootURL: rootURL
++      rootURL: rootURL,
++      onRegistrationPhase: onRegistrationPhase
+     )
++    onRegistrationPhase("service.project_detail")
+     return Self.projectDetail(
+       project, gitState: await ProjectGitStatus.read(project, deadline: deadline))
+   }
+diff --git a/Packages/BridgeCore/Sources/BridgeServiceCore/ProjectService.swift b/Packages/BridgeCore/Sources/BridgeServiceCore/ProjectService.swift
+index 68a37a2..14e11b5 100644
+--- a/Packages/BridgeCore/Sources/BridgeServiceCore/ProjectService.swift
++++ b/Packages/BridgeCore/Sources/BridgeServiceCore/ProjectService.swift
+@@ -23,17 +23,22 @@ public actor ServiceProjectService {
+   public func register(
+     name: String,
+     rootURL: URL,
+-    id requestedID: ProjectID? = nil
++    id requestedID: ProjectID? = nil,
++    onRegistrationPhase: @Sendable (String) -> Void = { _ in }
+   ) async throws -> ServiceProjectRecord {
+     let date = now()
++    let root = try ServiceRootIdentity(capturing: rootURL, onRegistrationPhase: onRegistrationPhase)
++    onRegistrationPhase("project.construct_record")
+     let project = try ServiceProjectRecord(
+       id: requestedID ?? makeProjectID(),
+       name: name,
+-      root: ServiceRootIdentity(capturing: rootURL),
++      root: root,
+       createdAt: date,
+       updatedAt: date
+     )
++    onRegistrationPhase("project.database_insert")
+     try await store.insertProject(project)
++    onRegistrationPhase("project.database_committed")
+     return project
+   }
+ 
+diff --git a/Packages/BridgeCore/Sources/BridgeServiceCore/ServiceModels.swift b/Packages/BridgeCore/Sources/BridgeServiceCore/ServiceModels.swift
+index cc6f9c6..24bb3c1 100644
+--- a/Packages/BridgeCore/Sources/BridgeServiceCore/ServiceModels.swift
++++ b/Packages/BridgeCore/Sources/BridgeServiceCore/ServiceModels.swift
+@@ -99,8 +99,12 @@ public struct ServiceRootIdentity: Codable, Equatable, Hashable, Sendable {
+     self.volumeUUID = volumeUUID
+   }
+ 
+-  public init(capturing url: URL) throws {
+-    let root = try RegisteredRoot(capturing: url)
++  public init(
++    capturing url: URL,
++    onRegistrationPhase: @Sendable (String) -> Void = { _ in }
++  ) throws {
++    let root = try RegisteredRoot(capturing: url, onRegistrationPhase: onRegistrationPhase)
++    onRegistrationPhase("root.validate_canonical_identity")
+     try self.init(
+       canonicalPath: root.canonicalPath,
+       device: root.identity.device,
+diff --git a/Packages/BridgeCore/Sources/BridgeServiceHost/BridgeServiceRequestController+ProjectOperations.swift b/Packages/BridgeCore/Sources/BridgeServiceHost/BridgeServiceRequestController+ProjectOperations.swift
+index d2a9207..47388a9 100644
+--- a/Packages/BridgeCore/Sources/BridgeServiceHost/BridgeServiceRequestController+ProjectOperations.swift
++++ b/Packages/BridgeCore/Sources/BridgeServiceHost/BridgeServiceRequestController+ProjectOperations.swift
+@@ -2,7 +2,41 @@ import BridgeDomain
+ import BridgeIPC
+ import BridgeProjects
+ import BridgeServiceCore
++import BridgeSecurity
+ import Foundation
++import Logging
++
++// Per-request state; shared only with the registration callback.
++private final class ProjectRegistrationTrace: @unchecked Sendable {
++  private let lock = NSLock()
++  private var current = "ipc.start"
++  private var phases = ["ipc.start"]
++
++  func set(_ stage: String) {
++    lock.lock()
++    defer { lock.unlock() }
++    current = stage
++    if phases.count < 32 { phases.append(stage) }
++  }
++
++  func get() -> String {
++    lock.lock()
++    defer { lock.unlock() }
++    return current
++  }
++
++  func chain() -> String {
++    lock.lock()
++    defer { lock.unlock() }
++    return phases.joined(separator: ">")
++  }
++
++  func committed() -> Bool {
++    lock.lock()
++    defer { lock.unlock() }
++    return phases.contains("project.database_committed")
++  }
++}
+ 
+ extension BridgeServiceRequestController {
+   func handleListProjects(_ request: BridgeServiceIPCRequest) async throws -> Data {
+@@ -36,19 +70,70 @@ extension BridgeServiceRequestController {
+   }
+ 
+   func handleRegisterProject(_ request: BridgeServiceIPCRequest) async throws -> Data {
+-    let payload = try BridgeServiceIPCCodec.payload(
+-      IPCProjectRegistrationRequest.self,
+-      from: request
+-    )
+-    let detail = try await composition.application.serviceRegisterManagedProject(
+-      name: payload.name,
+-      rootURL: try Self.absoluteDirectoryURL(payload.absolutePath),
+-      deadline: Self.deadline()
+-    )
+-    return try BridgeServiceIPCCodec.success(
+-      requestID: request.requestID,
+-      payload: detail
+-    )
++    let logger = Logger(label: "CodexBridge.ProjectRegistration")
++    // The IPC request ID is normally a UUID. Never emit arbitrary caller text or paths.
++    let correlationID = UUID(uuidString: request.requestID)?.uuidString ?? "invalid"
++    let trace = ProjectRegistrationTrace()
++    let phase: @Sendable (String) -> Void = { stage in
++      trace.set(stage)
++      logger.info("registerProject phase=\(stage) request_id=\(correlationID)")
++    }
++    do {
++      phase("ipc.decode_payload")
++      let payload = try BridgeServiceIPCCodec.payload(IPCProjectRegistrationRequest.self, from: request)
++      phase("ipc.absolute_directory_url")
++      let rootURL = try Self.absoluteDirectoryURL(payload.absolutePath)
++      let detail = try await composition.application.serviceRegisterManagedProject(
++        name: payload.name, rootURL: rootURL, deadline: Self.deadline(),
++        onRegistrationPhase: phase
++      )
++      phase("ipc.encode_response")
++      let response = try BridgeServiceIPCCodec.success(requestID: request.requestID, payload: detail)
++      phase("ipc.success")
++      return response
++    } catch {
++      // Preserve the original error for the existing IPC mapper.
++      // Avoid localizedDescription and raw payloads: these may contain private paths.
++      let errorType = String(reflecting: type(of: error))
++      let errorCode = (error as NSError).code
++      var detail = "typed_error"
++      if let pathError = error as? PathSecurityError {
++        switch pathError {
++        case .rootUnavailable: detail = "root_unavailable"
++        case .rootIdentityChanged: detail = "root_identity_changed"
++        case .readFailed(let code): detail = "filesystem_read_failed_\(code)"
++        default: detail = "other_path_security_error"
++        }
++      }
++      logger.error(
++        "registerProject failed request_id=\(correlationID) stage=\(trace.get()) phase_trace=\(trace.chain()) type=\(errorType) code=\(errorCode) detail=\(detail)"
++      )
++      // Do not delete a successfully committed project on response encoding failure:
++      // it may already be visible to another authorized request. Report the actual state.
++      if trace.committed() {
++        return Self.fallbackFailure(
++          requestID: request.requestID, code: "project_registered_response_failed",
++          message: "The project was registered but the response failed. Refresh the project list.")
++      }
++      if let pathError = error as? PathSecurityError {
++        switch pathError {
++        case .rootUnavailable:
++          return Self.fallbackFailure(
++            requestID: request.requestID, code: "project_root_unavailable",
++            message: "The selected project directory is unavailable.")
++        case .readFailed:
++          return Self.fallbackFailure(
++            requestID: request.requestID, code: "project_root_identity_unreadable",
++            message: "The selected project directory identity could not be read.")
++        case .pathEscapeBlocked:
++          return Self.fallbackFailure(
++            requestID: request.requestID, code: "project_root_alias_denied",
++            message: "The selected root resolves to an unsupported path alias.")
++        default: break
++        }
++      }
++      throw error
++    }
+   }
+ 
+   func handleGetProjectCommands(_ request: BridgeServiceIPCRequest) async throws -> Data {
+diff --git a/Packages/BridgeCore/Sources/BridgeServiceHost/BridgeServiceRequestController+SupportProject.swift b/Packages/BridgeCore/Sources/BridgeServiceHost/BridgeServiceRequestController+SupportProject.swift
+index e357305..1aa7e9c 100644
+--- a/Packages/BridgeCore/Sources/BridgeServiceHost/BridgeServiceRequestController+SupportProject.swift
++++ b/Packages/BridgeCore/Sources/BridgeServiceHost/BridgeServiceRequestController+SupportProject.swift
+@@ -3,6 +3,7 @@ import BridgeDomain
+ import BridgeIPC
+ import BridgeProjects
+ import BridgeServiceCore
++import BridgeSecurity
+ import Foundation
+ 
+ extension BridgeServiceRequestController {
+@@ -53,6 +54,17 @@ extension BridgeServiceRequestController {
+     else {
+       throw ServiceStoreError.invalidArgument("project.path")
+     }
++    #if os(Windows)
++      if let driveRoot = RegisteredRoot.canonicalWindowsDriveRoot(path) {
++        return URL(fileURLWithPath: driveRoot, isDirectory: true)
++      }
++      // Reject lexical aliases that would silently select the entire volume.
++      if let lexical = AgentPathSemantics.canonicalPath(path, style: .windows),
++        RegisteredRoot.canonicalWindowsDriveRoot(lexical) != nil
++      {
++        throw ServiceStoreError.invalidArgument("project.path")
++      }
++    #endif
+     return URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
+   }
+ }
+diff --git a/Packages/BridgeCore/Tests/BridgeConnectorRegressionTests/project-grants.test.mjs b/Packages/BridgeCore/Tests/BridgeConnectorRegressionTests/project-grants.test.mjs
+new file mode 100644
+index 0000000..7b2e71d
+--- /dev/null
++++ b/Packages/BridgeCore/Tests/BridgeConnectorRegressionTests/project-grants.test.mjs
+@@ -0,0 +1,64 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { mkdir, mkdtemp, readFile, rm, writeFile, realpath, symlink } from 'node:fs/promises';
++import path from 'node:path';
++import os from 'node:os';
++import { ProjectGrants } from '../../Sources/BridgeDeepSeekHarnessDesktop/Resources/DSHDesktopConnector/project-grants.mjs';
++
++test('real connector: parent grant, new child access, exact session binding, resync, revocation', async () => {
++  const base = await mkdtemp(path.join(os.tmpdir(), 'BridgeGrantRegression-'));
++  try {
++    const parent = path.join(base,'workspace');
++    const first = path.join(parent,'first');
++    await mkdir(first, { recursive: true });
++    await writeFile(path.join(first,'proof.txt'),'first');
++    const grants = new ProjectGrants(), peer = 'synthetic-peer';
++    await grants.sync(peer, [parent]);
++    const authorized = await grants.require(peer,parent);
++    assert.equal(authorized, await realpath(parent));
++    assert.equal(await readFile(path.join(authorized,'first','proof.txt'),'utf8'),'first');
++    const second = path.join(parent,'second');
++    await mkdir(second);
++    await writeFile(path.join(second,'proof.txt'),'second');
++    assert.equal(await readFile(path.join(authorized,'second','proof.txt'),'utf8'),'second');
++    await assert.rejects(grants.require(peer,second), {code:'project_not_authorized'});
++    await assert.rejects(grants.require('other-peer',parent), {code:'project_not_authorized'});
++    const nativeParent = { summary: async () => ({cwd:parent}) };
++    const nativeChild = { summary: async () => ({cwd:second}) };
++    await grants.requireSession(peer,parent,'synthetic-session',nativeParent);
++    await assert.rejects(grants.requireSession(peer,parent,'synthetic-session',nativeChild), {code:'session_project_mismatch'});
++    const restarted = new ProjectGrants();
++    await assert.rejects(restarted.require(peer,parent), {code:'project_not_authorized'});
++    await restarted.sync(peer,[parent]);
++    await restarted.require(peer,parent);
++    restarted.revoke(peer);
++    await assert.rejects(restarted.require(peer,parent), {code:'project_not_authorized'});
++    assert.equal(await readFile(path.join(second,'proof.txt'),'utf8'),'second');
++  } finally { await rm(base,{recursive:true,force:true}); }
++});
++
++test('actual connector: a junction outside parent is not a registered project or matching session', async () => {
++  const base = await mkdtemp(path.join(os.tmpdir(), 'BridgeGrantAliasRegression-'));
++  try {
++    const parent = path.join(base, 'workspace');
++    const sibling = path.join(base, 'outside');
++    await mkdir(parent);
++    await mkdir(sibling);
++    await writeFile(path.join(sibling, 'sentinel.txt'), 'outside');
++    const escape = path.join(parent, 'junction');
++    // Junction on Windows, directory symlink elsewhere; both fixtures are disposable.
++    await symlink(sibling, escape, process.platform === 'win32' ? 'junction' : 'dir');
++    const grants = new ProjectGrants();
++    await grants.sync('peer', [parent]);
++    await assert.rejects(grants.require('peer', escape), {code:'project_not_authorized'});
++    await assert.rejects(grants.requireSession('peer', parent, 'other-session',
++      {summary: async () => ({cwd: escape})}), {code:'session_project_mismatch'});
++    await grants.sync('peer', []);
++    await assert.rejects(grants.require('peer',parent), {code:'project_not_authorized'});
++    assert.equal(await readFile(path.join(sibling,'sentinel.txt'),'utf8'),'outside');
++  } finally {
++    const relative = path.relative(os.tmpdir(), base);
++    assert.ok(relative.startsWith('BridgeGrantAliasRegression-') && !relative.includes(path.sep));
++    await rm(base,{recursive:true,force:true});
++  }
++});
+diff --git a/Packages/BridgeCore/Tests/BridgeVolumeRootRegressionTests/BridgeVolumeRootRegressionTests.swift b/Packages/BridgeCore/Tests/BridgeVolumeRootRegressionTests/BridgeVolumeRootRegressionTests.swift
+new file mode 100644
+index 0000000..1463e3d
+--- /dev/null
++++ b/Packages/BridgeCore/Tests/BridgeVolumeRootRegressionTests/BridgeVolumeRootRegressionTests.swift
+@@ -0,0 +1,342 @@
++import BridgeAgentCore
++import BridgeDomain
++import BridgeSecurity
++import BridgeServiceCore
++@testable import BridgeServiceHost
++import Foundation
++import XCTest
++#if os(Windows)
++  import WinSDK
++#endif
++
++final class BridgeVolumeRootRegressionTests: XCTestCase, @unchecked Sendable {
++  func testWindowsDriveRootLexicalForms() throws {
++    XCTAssertEqual(RegisteredRoot.canonicalWindowsDriveRoot("D:\\"), "D:/")
++    XCTAssertEqual(RegisteredRoot.canonicalWindowsDriveRoot("d:/"), "D:/")
++    for notRoot in ["D:", "D:folder", "D:/folder", "D:/.", "D:/x/..", "D://", "\\\\?\\D:\\", "\\\\server\\share", "1:/"] {
++      XCTAssertNil(RegisteredRoot.canonicalWindowsDriveRoot(notRoot), notRoot)
++    }
++    XCTAssertTrue(AgentPathSemantics.isAbsolute("D:\\", style: .windows))
++    XCTAssertTrue(AgentPathSemantics.isAbsolute("D:/", style: .windows))
++    XCTAssertFalse(AgentPathSemantics.isAbsolute("D:", style: .windows))
++    XCTAssertEqual(AgentPathSemantics.relativePath("D:/example/nested", from: "D:\\", style: .windows), "example\\nested")
++    XCTAssertFalse(AgentPathSemantics.isContained("E:/example", in: "D:/", style: .windows))
++    XCTAssertFalse(AgentPathSemantics.isContained("D:/research-other", in: "D:/research", style: .windows))
++  }
++
++  #if os(Windows)
++    func testIPCAbsoluteRootURLPreservesPathAndRejectsAliases() throws {
++      for raw in ["D:\\", "D:/", "d:/"] {
++        let url = try BridgeServiceRequestController.absoluteDirectoryURL(raw)
++        XCTAssertEqual(RegisteredRoot.canonicalWindowsDriveRoot(url.path), "D:/")
++      }
++      for invalid in ["D:", "D:relative", "D:/./", "D:/folder/..", "\\\\?\\D:\\"] {
++        XCTAssertThrowsError(try BridgeServiceRequestController.absoluteDirectoryURL(invalid), invalid)
++      }
++    }
++
++    func testDDriveIdentityReadOnly() throws {
++      // Filesystem identity inspection only: never register the real drive.
++      // Probe existence independently so a Foundation root-normalization defect cannot skip the test.
++      let attributes = "D:\\".withCString(encodedAs: UTF16.self) { GetFileAttributesW($0) }
++      guard attributes != INVALID_FILE_ATTRIBUTES else {
++        throw XCTSkip("D: is absent or inaccessible to Win32; requires a Windows runner with D:")
++      }
++      let backslash = try ServiceRootIdentity(capturing: URL(fileURLWithPath: "D:\\", isDirectory: true))
++      let slash = try ServiceRootIdentity(capturing: URL(fileURLWithPath: "D:/", isDirectory: true))
++      XCTAssertEqual(backslash.canonicalPath, "D:/")
++      XCTAssertEqual(slash.canonicalPath, "D:/")
++      XCTAssertEqual(backslash.device, slash.device)
++      XCTAssertEqual(backslash.inode, slash.inode)
++      XCTAssertEqual(AgentPathSemantics.canonicalPath(backslash.canonicalPath, style: .windows),
++                     AgentPathSemantics.canonicalPath(slash.canonicalPath, style: .windows))
++      try backslash.validateCurrentIdentity()
++      try slash.validateCurrentIdentity()
++      let changedDevice = try ServiceRootIdentity(
++        canonicalPath: backslash.canonicalPath, device: backslash.device ^ 1,
++        inode: backslash.inode, volumeUUID: nil)
++      XCTAssertFalse(changedDevice.matches(backslash))
++    }
++    func testDisposableVolumeRegistrationAndDuplicate() async throws {
++      let environment = ProcessInfo.processInfo.environment
++      guard environment["BRIDGE_TEST_DISPOSABLE_VM"] == "1",
++        let designated = environment["BRIDGE_TEST_DISPOSABLE_VOLUME"],
++        let rootPath = RegisteredRoot.canonicalWindowsDriveRoot(designated)
++      else { throw XCTSkip("Requires a dedicated VM and disposable marked volume") }
++      let root = URL(fileURLWithPath: rootPath, isDirectory: true)
++      let marker = root.appendingPathComponent(".bridge-disposable-test-volume")
++      guard (try? String(contentsOf: marker, encoding: .utf8)) == "DISPOSABLE BRIDGE TEST VOLUME\n"
++      else { throw XCTSkip("Disposable volume marker not found; do not register any host drive") }
++
++      let fixture = FileManager.default.temporaryDirectory.appendingPathComponent(
++        "BridgeVolumeDB-" + UUID().uuidString, isDirectory: true)
++      try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: false)
++      defer { try? FileManager.default.removeItem(at: fixture) }
++      let db = fixture.appendingPathComponent("volume-test.sqlite")
++      let store = try SimpleServiceStore(path: db.path)
++      let projects = ServiceProjectService(store: store)
++      let backslash = rootPath.replacingOccurrences(of: "/", with: "\\")
++      let record = try await projects.register(
++        name: "disposable-volume", rootURL: URL(fileURLWithPath: backslash, isDirectory: true))
++      try record.root.validateCurrentIdentity()
++      XCTAssertEqual(record.root.canonicalPath, rootPath)
++
++      let resolver = ProjectPathResolver(root: try RegisteredRoot(capturing: root))
++      let token = "BridgeVolumeFixture-" + UUID().uuidString
++      let fixtureOnVolume = root.appendingPathComponent(token, isDirectory: true)
++      let mutations = SecureProjectDirectoryMutation()
++      _ = try mutations.apply(
++        action: .createDirectory, relativePath: SecureRelativePath(token),
++        destinationRelativePath: nil, through: resolver)
++      defer { try? FileManager.default.removeItem(at: fixtureOnVolume) }
++      for name in ["first", "second"] {
++        _ = try mutations.apply(
++          action: .createDirectory, relativePath: SecureRelativePath(token + "/" + name),
++          destinationRelativePath: nil, through: resolver)
++      }
++      let reader = SecureFileReader()
++      let writer = SecureProjectFileWriter()
++      let original = try SecureRelativePath(token + "/first/proof.txt")
++      let updated = try SecureRelativePath(token + "/second/proof.txt")
++      let initial = try writer.write(
++        relativePath: original, through: resolver, mode: .create,
++        content: Data("volume fixture".utf8), expectedSHA256: nil, createParents: false)
++      XCTAssertEqual(try reader.read(original, through: resolver).text, "volume fixture")
++      _ = try mutations.apply(
++        action: .moveFile(sourceExpectedSHA256: initial.newRevision.sha256, destinationExpectedAbsent: true),
++        relativePath: original, destinationRelativePath: updated, through: resolver)
++      let secondVersion = try writer.write(
++        relativePath: updated, through: resolver, mode: .replace,
++        content: Data("changed".utf8), expectedSHA256: initial.newRevision.sha256, createParents: false)
++      XCTAssertEqual(try reader.read(updated, through: resolver).text, "changed")
++      _ = try mutations.apply(
++        action: .deleteFile(expectedSHA256: secondVersion.newRevision.sha256),
++        relativePath: updated, destinationRelativePath: nil, through: resolver)
++      XCTAssertFalse(FileManager.default.fileExists(atPath: fixtureOnVolume.appendingPathComponent("second/proof.txt").path))
++
++      // Exercise staging directly at the disposable volume root, not only subfolders.
++      let topName = "BridgeVolumeTop-" + UUID().uuidString + ".txt"
++      let topPath = try SecureRelativePath(topName)
++      let topURL = root.appendingPathComponent(topName)
++      defer { try? FileManager.default.removeItem(at: topURL) }
++      let topInitial = try writer.write(
++        relativePath: topPath, through: resolver, mode: .create,
++        content: Data("top".utf8), expectedSHA256: nil, createParents: false)
++      let topUpdated = try writer.write(
++        relativePath: topPath, through: resolver, mode: .replace,
++        content: Data("changed top".utf8), expectedSHA256: topInitial.newRevision.sha256, createParents: false)
++      XCTAssertEqual(try reader.read(topPath, through: resolver).text, "changed top")
++      _ = try mutations.apply(
++        action: .deleteFile(expectedSHA256: topUpdated.newRevision.sha256),
++        relativePath: topPath, destinationRelativePath: nil, through: resolver)
++      XCTAssertThrowsError(try SecureRelativePath("../outside"))
++
++      do {
++        _ = try await projects.register(name: "duplicate", rootURL: root)
++        XCTFail("Root spelling alias must not create a second project")
++      } catch ServiceStoreError.duplicateProjectRoot(_) { }
++      let count = try await projects.projects().count
++      XCTAssertEqual(count, 1)
++      // Recreate service/store objects to verify persistence on the independent DB.
++      let reopened = try SimpleServiceStore(path: db.path)
++      let secondService = ServiceProjectService(store: reopened)
++      let persisted = try await secondService.project(id: record.id)
++      XCTAssertNotNil(persisted)
++      try persisted?.root.validateCurrentIdentity()
++      try await secondService.remove(projectID: record.id)
++      let thirdService = ServiceProjectService(store: try SimpleServiceStore(path: db.path))
++      let revoked = try await thirdService.project(id: record.id)
++      XCTAssertNil(revoked)
++    }
++    func testDisposableVolumeCrossVolumeJunctionAndSubstRejected() throws {
++      let e = ProcessInfo.processInfo.environment
++      guard e["BRIDGE_TEST_DISPOSABLE_VM"] == "1",
++        let designated = e["BRIDGE_TEST_DISPOSABLE_VOLUME"],
++        let rootPath = RegisteredRoot.canonicalWindowsDriveRoot(designated),
++        let alias = e["BRIDGE_TEST_SUBST_ALIAS"],
++        RegisteredRoot.canonicalWindowsDriveRoot(alias) != nil,
++        let substTarget = e["BRIDGE_TEST_SUBST_TARGET"],
++        let linkRelative = e["BRIDGE_TEST_CROSS_VOLUME_FILE"]
++      else { throw XCTSkip("Requires VM-only junction and SUBST fixtures") }
++      let root = URL(fileURLWithPath: rootPath, isDirectory: true)
++      guard (try? String(contentsOf: root.appendingPathComponent(".bridge-disposable-test-volume"), encoding: .utf8))
++        == "DISPOSABLE BRIDGE TEST VOLUME\n"
++      else { throw XCTSkip("Disposable volume marker not found") }
++      let resolver = ProjectPathResolver(root: try RegisteredRoot(capturing: root))
++      let relative = try SecureRelativePath(linkRelative)
++      let first = try XCTUnwrap(relative.components.first)
++      XCTAssertGreaterThanOrEqual(relative.components.count, 2)
++      let junction = root.appendingPathComponent(first).path
++      let attributes = junction.withCString(encodedAs: UTF16.self) { GetFileAttributesW($0) }
++      XCTAssertNotEqual(attributes, INVALID_FILE_ATTRIBUTES)
++      XCTAssertNotEqual(attributes & DWORD(FILE_ATTRIBUTE_REPARSE_POINT), 0)
++      let target = try nativeIdentity(root.appendingPathComponent(relative.value).path)
++      XCTAssertNotEqual(target.device, resolver.root.identity.device, "Fixture must cross volumes")
++      let aliasIdentity = try nativeIdentity(alias)
++      XCTAssertEqual(aliasIdentity, try nativeIdentity(substTarget), "Alias must resolve to the designated fixture")
++      XCTAssertNotEqual(aliasIdentity, resolver.root.identity, "Alias must not identify the registered volume root")
++      XCTAssertThrowsError(try SecureFileReader().read(relative, through: resolver)) { error in
++        XCTAssertEqual(error as? PathSecurityError, .pathEscapeBlocked)
++      }
++      XCTAssertThrowsError(
++        try RegisteredRoot(capturing: URL(fileURLWithPath: alias, isDirectory: true))) { error in
++        XCTAssertEqual(error as? PathSecurityError, .pathEscapeBlocked)
++      }
++    }
++
++    private func nativeIdentity(_ path: String) throws -> FileSystemIdentity {
++      let handle = path.withCString(encodedAs: UTF16.self) { wide in
++        CreateFileW(wide, DWORD(0), DWORD(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE),
++          nil, DWORD(OPEN_EXISTING), DWORD(FILE_FLAG_BACKUP_SEMANTICS), nil)
++      }
++      guard let handle, handle != INVALID_HANDLE_VALUE else {
++        throw PathSecurityError.readFailed(Int32(GetLastError()))
++      }
++      defer { _ = CloseHandle(handle) }
++      var info = BY_HANDLE_FILE_INFORMATION()
++      guard GetFileInformationByHandle(handle, &info) else {
++        throw PathSecurityError.readFailed(Int32(GetLastError()))
++      }
++      return FileSystemIdentity(
++        device: UInt64(info.dwVolumeSerialNumber),
++        inode: (UInt64(info.nFileIndexHigh) << 32) | UInt64(info.nFileIndexLow))
++    }
++  #endif
++
++  func testOrdinaryParentRegistrationChildAccessPersistenceAndRevocation() async throws {
++    let fm = FileManager.default
++    let fixture = fm.temporaryDirectory.appendingPathComponent(
++      "BridgeRootRegression-" + UUID().uuidString, isDirectory: true)
++    try fm.createDirectory(at: fixture, withIntermediateDirectories: false)
++    defer { try? fm.removeItem(at: fixture) } // only this unique synthetic fixture
++    let parent = fixture.appendingPathComponent("workspace", isDirectory: true)
++    try fm.createDirectory(at: parent, withIntermediateDirectories: false)
++    let first = parent.appendingPathComponent("first", isDirectory: true)
++    try fm.createDirectory(at: first, withIntermediateDirectories: false)
++    try Data("existing".utf8).write(to: first.appendingPathComponent("proof.txt"))
++    let db = fixture.appendingPathComponent("isolated.sqlite")
++
++    let id = try await registerFixtureAndVerify(parent: parent, db: db)
++    // Reopen from disk using a new store, not a live production service.
++    let reopened = try SimpleServiceStore(path: db.path)
++    let projects = ServiceProjectService(store: reopened)
++    let persistedValue = try await projects.project(id: id)
++    let persisted = try XCTUnwrap(persistedValue)
++    try persisted.root.validateCurrentIdentity()
++
++    let second = parent.appendingPathComponent("second", isDirectory: true)
++    try fm.createDirectory(at: second, withIntermediateDirectories: false)
++    try Data("new child".utf8).write(to: second.appendingPathComponent("proof.txt"))
++    let resolver = ProjectPathResolver(root: try RegisteredRoot(capturing: parent))
++    for relative in ["first/proof.txt", "second/proof.txt"] {
++      let resolved = try resolver.resolve(SecureRelativePath(relative))
++      XCTAssertTrue(fm.fileExists(atPath: resolved.canonicalURL.path))
++    }
++    let reader = SecureFileReader()
++    XCTAssertEqual(try reader.read(SecureRelativePath("first/proof.txt"), through: resolver).text, "existing")
++    let writer = SecureProjectFileWriter()
++    let createdPath = try SecureRelativePath("second/synthetic-write.txt")
++    let created = try writer.write(
++      relativePath: createdPath, through: resolver, mode: .create,
++      content: Data("first version".utf8), expectedSHA256: nil, createParents: false)
++    let replaced = try writer.write(
++      relativePath: createdPath, through: resolver, mode: .replace,
++      content: Data("second version".utf8), expectedSHA256: created.newRevision.sha256,
++      createParents: false)
++    XCTAssertEqual(try reader.read(createdPath, through: resolver).text, "second version")
++    let moved = try SecureRelativePath("first/moved.txt")
++    let mutations = SecureProjectDirectoryMutation()
++    _ = try mutations.apply(
++      action: .moveFile(sourceExpectedSHA256: replaced.newRevision.sha256, destinationExpectedAbsent: true),
++      relativePath: createdPath, destinationRelativePath: moved, through: resolver)
++    XCTAssertEqual(try reader.read(moved, through: resolver).text, "second version")
++    _ = try mutations.apply(
++      action: .deleteFile(expectedSHA256: replaced.newRevision.sha256),
++      relativePath: moved, destinationRelativePath: nil, through: resolver)
++    XCTAssertFalse(fm.fileExists(atPath: first.appendingPathComponent("moved.txt").path))
++    XCTAssertThrowsError(try SecureRelativePath("../outside"))
++    #if os(Windows)
++      XCTAssertThrowsError(try SecureRelativePath("C:/outside"))
++      XCTAssertThrowsError(try SecureRelativePath("D:outside"))
++    #endif
++    let registeredBefore = try await projects.projects()
++    XCTAssertEqual(registeredBefore.count, 1)
++    let badIdentity = try ServiceRootIdentity(
++      canonicalPath: persisted.root.canonicalPath, device: persisted.root.device,
++      inode: persisted.root.inode ^ 1, volumeUUID: persisted.root.volumeUUID)
++    XCTAssertFalse(persisted.root.matches(badIdentity))
++    try await projects.remove(projectID: id)
++    let removed = try await projects.project(id: id)
++    XCTAssertNil(removed)
++    XCTAssertTrue(fm.fileExists(atPath: first.appendingPathComponent("proof.txt").path))
++    XCTAssertTrue(fm.fileExists(atPath: second.appendingPathComponent("proof.txt").path))
++  }
++
++  func testSymbolicLinkOutsideParentRejected() throws {
++    let fm = FileManager.default
++    let fixture = fm.temporaryDirectory.appendingPathComponent(
++      "BridgeLinkRegression-" + UUID().uuidString, isDirectory: true)
++    try fm.createDirectory(at: fixture, withIntermediateDirectories: false)
++    defer { try? fm.removeItem(at: fixture) }
++    let parent = fixture.appendingPathComponent("workspace", isDirectory: true)
++    let outside = fixture.appendingPathComponent("outside", isDirectory: true)
++    try fm.createDirectory(at: parent, withIntermediateDirectories: false)
++    try fm.createDirectory(at: outside, withIntermediateDirectories: false)
++    let outsideFile = outside.appendingPathComponent("proof.txt")
++    try Data("outside sentinel".utf8).write(to: outsideFile)
++    do {
++      try fm.createSymbolicLink(at: parent.appendingPathComponent("escape"), withDestinationURL: outside)
++    } catch {
++      throw XCTSkip("This runner cannot create a symbolic link; junction test required on Windows")
++    }
++    let resolver = ProjectPathResolver(root: try RegisteredRoot(capturing: parent))
++    let path = try SecureRelativePath("escape/proof.txt")
++    XCTAssertThrowsError(try SecureFileReader().read(path, through: resolver))
++    XCTAssertEqual(try String(contentsOf: outsideFile, encoding: .utf8), "outside sentinel")
++  }
++
++  func testUnavailableRootDoesNotCreateProject() async throws {
++    let fm = FileManager.default
++    let absent = fm.temporaryDirectory.appendingPathComponent(
++      "BridgeAbsentRoot-" + UUID().uuidString, isDirectory: true)
++    XCTAssertFalse(fm.fileExists(atPath: absent.path))
++    let store = try SimpleServiceStore.inMemory()
++    let projects = ServiceProjectService(store: store)
++    let phases = RegistrationPhases()
++    do {
++      _ = try await projects.register(
++        name: "missing-fixture", rootURL: absent,
++        onRegistrationPhase: { phases.append($0) })
++      XCTFail("Missing root must be rejected")
++    } catch PathSecurityError.rootUnavailable {
++      XCTAssertEqual(phases.last, "root.directory_check")
++    }
++    let all = try await projects.projects()
++    XCTAssertTrue(all.isEmpty)
++  }
++
++  private func registerFixtureAndVerify(parent: URL, db: URL) async throws -> ProjectID {
++    let store = try SimpleServiceStore(path: db.path)
++    let projects = ServiceProjectService(store: store)
++    let record = try await projects.register(name: "synthetic-parent", rootURL: parent)
++    try record.root.validateCurrentIdentity()
++    let registered = try await projects.projects()
++    XCTAssertEqual(registered.count, 1)
++    return record.id
++  }
++}
++
++private final class RegistrationPhases: @unchecked Sendable {
++  private let lock = NSLock()
++  private var values: [String] = []
++  func append(_ value: String) {
++    lock.lock()
++    defer { lock.unlock() }
++    values.append(value)
++  }
++  var last: String? {
++    lock.lock()
++    defer { lock.unlock() }
++    return values.last
++  }
++}
