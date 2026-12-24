@@ -1,0 +1,165 @@
+name: Gemini consult isolated Windows validation
+'on':
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['gemini-consult.patch', '.github/workflows/gemini-consult-windows.yml']
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: windows-latest
+    timeout-minutes: 75
+    env:
+      SWIFT_VERSION: 6.3.3
+      TARGET_TRIPLE: x86_64-unknown-windows-msvc
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        path: ci-input
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      with:
+        repository: Fanch-hui/codex-bridge
+        ref: 972c0fca82460260da721da91f7704ffc0c7122f
+        path: upstream
+        persist-credentials: false
+    - name: Verify exact base and candidate hash before applying
+      shell: pwsh
+      run: |
+        $src=Join-Path $env:GITHUB_WORKSPACE 'upstream'
+        $patch=Join-Path $env:GITHUB_WORKSPACE 'ci-input\gemini-consult.patch'
+        if ((git -C $src rev-parse HEAD).Trim() -ne '972c0fca82460260da721da91f7704ffc0c7122f') { throw 'Upstream mismatch' }
+        if ((Get-FileHash -LiteralPath $patch -Algorithm SHA256).Hash -ne 'E3E0C927969CC7FD0FDC40B0CD520F6913F5F55DDB966755ECCBEC2FA4D62CFA') { throw 'Candidate hash mismatch' }
+        git -C $src apply --check $patch
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        git -C $src apply $patch
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        git -C $src diff --check
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    - name: Install Swift toolchain
+      shell: pwsh
+      run: '& "$env:GITHUB_WORKSPACE\upstream\.github\scripts\setup-windows-swift.ps1" -Version $env:SWIFT_VERSION'
+    - name: Install SQLite via vcpkg (for GRDB)
+      shell: pwsh
+      run: |
+        $triplet = "x64-windows"
+        & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install "sqlite3:$triplet"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $archDir = "x64"
+        $vsRoot = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" `
+          -latest -property installationPath | Select-Object -First 1
+        . "$env:GITHUB_WORKSPACE\upstream\Scripts\windows-build-environment.ps1"
+        $buildEnvironment = Get-WindowsBuildEnvironment -Architecture $archDir
+        $vcpkgRoot = "$env:VCPKG_INSTALLATION_ROOT\installed\$triplet"
+        $vcpkgBin = Join-Path $vcpkgRoot "bin"
+        $msvcInclude = Get-WindowsMSVCIncludePath -IncludeDirectory $buildEnvironment.IncludePaths[0] `
+          -SDKRoot $env:SDKROOT -StagingDirectory (Join-Path $env:RUNNER_TEMP "bridge-msvc-$archDir/include")
+        $includePaths = @((Join-Path $vcpkgRoot "include"), $msvcInclude) + @($buildEnvironment.IncludePaths | Select-Object -Skip 1)
+        Add-Content $env:GITHUB_ENV "INCLUDE=$($includePaths -join ';')"
+        $targetLibraryPaths = (@((Join-Path $vcpkgRoot "lib")) + $buildEnvironment.LibraryPaths) -join ";"
+        Add-Content $env:GITHUB_ENV "TARGET_LIBRARY_PATHS=$targetLibraryPaths"
+        . "$env:GITHUB_WORKSPACE\upstream\Scripts\windows-portable-support.ps1"
+        $expectedMachine = if ($archDir -eq "arm64") { [UInt16]0xAA64 } else { [UInt16]0x8664 }
+        if ((Get-PEMachine (Join-Path $vcpkgBin "sqlite3.dll")) -ne $expectedMachine) {
+          throw "SQLite runtime architecture does not match $archDir."
+        }
+        $vcRedistRoot = Get-ChildItem "$vsRoot\VC\Redist\MSVC" -Directory |
+          Where-Object { $_.Name -match "^[0-9]+(?:\.[0-9]+)+$" } |
+          Sort-Object { [version]$_.Name } -Descending |
+          Select-Object -First 1 -ExpandProperty FullName
+        if (-not $vcRedistRoot) { throw "Visual C++ Redistributable files are unavailable." }
+        Add-Content $env:GITHUB_ENV "CODEX_BRIDGE_VC_REDIST_ROOT=$vcRedistRoot"
+        Write-Host "LIB=$targetLibraryPaths"
+        Add-Content $env:GITHUB_ENV "LIB=$targetLibraryPaths"
+        if (-not (Test-Path (Join-Path $vcpkgBin "sqlite3.dll"))) {
+          throw "SQLite runtime is unavailable: $vcpkgBin\sqlite3.dll"
+        }
+        Add-Content $env:GITHUB_PATH $vcpkgBin
+    - name: Compile Windows application resources
+      shell: pwsh
+      run: |
+        $resourceOutput = Join-Path $env:GITHUB_WORKSPACE "upstream\.build\windows-resources\CodexBridgeWindowsApp.res"
+        & "$env:GITHUB_WORKSPACE\upstream\Scripts\compile-windows-resources.ps1" -OutputPath $resourceOutput
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Add-Content $env:GITHUB_ENV "CODEX_BRIDGE_WINDOWS_RESOURCE=$resourceOutput"
+    - name: Resolve SwiftPM dependencies
+      shell: pwsh
+      run: |
+        swift package --package-path upstream/Packages/BridgeCore resolve
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    - name: Compile original Windows application and service targets
+      working-directory: upstream/Packages/BridgeCore
+      shell: pwsh
+      run: |
+        . "$env:GITHUB_WORKSPACE\upstream\Scripts\windows-swift-arguments.ps1"
+        $swiftArguments = @(Get-WindowsSwiftArguments -VcpkgInstalledRoot "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows" -TargetTriple $env:TARGET_TRIPLE -LibraryPaths ($env:TARGET_LIBRARY_PATHS -split ';'))
+        $logs = Join-Path $env:GITHUB_WORKSPACE 'BridgeCI-Evidence'
+        New-Item -ItemType Directory -Path $logs -Force | Out-Null
+        $PSNativeCommandUseErrorActionPreference = $false
+        swift --version 2>&1 | Tee-Object -FilePath (Join-Path $logs 'swift-version.txt')
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        swift build @swiftArguments -c release --product codex-bridge-windows-app 2>&1 | Tee-Object -FilePath (Join-Path $logs 'windows-app-build.txt')
+        $rc=$LASTEXITCODE;Add-Content -LiteralPath (Join-Path $logs 'windows-app-build.txt') "exit=$rc";if($rc -ne 0){exit $rc}
+        swift build @swiftArguments -c release --product codex-bridge-service 2>&1 | Tee-Object -FilePath (Join-Path $logs 'windows-service-build.txt')
+        $rc=$LASTEXITCODE;Add-Content -LiteralPath (Join-Path $logs 'windows-service-build.txt') "exit=$rc";if($rc -ne 0){exit $rc}
+    - name: Run native consultation catalog and receipt tests
+      working-directory: upstream/Packages/BridgeCore
+      shell: pwsh
+      run: |
+        . "$env:GITHUB_WORKSPACE\upstream\Scripts\windows-swift-arguments.ps1"
+        $swiftArguments = @(Get-WindowsSwiftArguments -VcpkgInstalledRoot "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows" -TargetTriple $env:TARGET_TRIPLE -LibraryPaths ($env:TARGET_LIBRARY_PATHS -split ';'))
+        $logs = Join-Path $env:GITHUB_WORKSPACE 'BridgeCI-Evidence'
+        New-Item -ItemType Directory -Path $logs -Force | Out-Null
+        $PSNativeCommandUseErrorActionPreference = $false
+        swift test @swiftArguments --filter BridgeGeminiConsultTests 2>&1 | Tee-Object -FilePath (Join-Path $logs 'swift-consult-tests.txt')
+        $rc=$LASTEXITCODE;Add-Content -LiteralPath (Join-Path $logs 'swift-consult-tests.txt') "exit=$rc";if($rc -ne 0){exit $rc}
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 24.24.0
+    - name: Run consultation Node synthetic tests
+      shell: pwsh
+      run: |
+        $logs=Join-Path $env:GITHUB_WORKSPACE 'BridgeCI-Evidence'
+        node --test upstream/Integrations/EmbeddedDSH/host/gemini-consult.test.mjs 2>&1 | Tee-Object -FilePath (Join-Path $logs 'gemini-consult-tests.txt')
+        $rc=$LASTEXITCODE;Add-Content -LiteralPath (Join-Path $logs 'gemini-consult-tests.txt') "exit=$rc";if($rc -ne 0){exit $rc}
+    - name: Package isolated candidate binaries and host sources (not an installer)
+      working-directory: upstream/Packages/BridgeCore
+      shell: pwsh
+      run: |
+        . "$env:GITHUB_WORKSPACE\upstream\Scripts\windows-swift-arguments.ps1"
+        $swiftArguments = @(Get-WindowsSwiftArguments -VcpkgInstalledRoot "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows" -TargetTriple $env:TARGET_TRIPLE -LibraryPaths ($env:TARGET_LIBRARY_PATHS -split ';'))
+        $buildArguments = @($swiftArguments) + @("-c", "release")
+        $binOutput = & swift build @buildArguments --show-bin-path
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $binPath = ($binOutput | Select-Object -Last 1).ToString().Trim()
+        $candidate = Join-Path $env:GITHUB_WORKSPACE 'GeminiConsultCandidate'
+        New-Item -Force -ItemType Directory -Path $candidate, (Join-Path $candidate 'host') | Out-Null
+        foreach ($file in @('codex-bridge-service.exe','codex-bridge-windows-app.exe')) {
+          Copy-Item -LiteralPath (Join-Path $binPath $file) -Destination $candidate -ErrorAction Stop
+          Get-AuthenticodeSignature (Join-Path $candidate $file) | Select-Object Path, Status | Out-File -Append (Join-Path $candidate 'signature-status.txt')
+        }
+        $hostPath = Join-Path $env:GITHUB_WORKSPACE 'upstream\Integrations\EmbeddedDSH\host'
+        foreach ($file in @('provider-actions.mjs','gemini-consult.mjs')) {
+          Copy-Item -LiteralPath (Join-Path $hostPath $file) -Destination (Join-Path $candidate 'host') -ErrorAction Stop
+        }
+        $base = (git rev-parse HEAD).Trim()
+        $patchHash = (Get-FileHash (Join-Path $env:GITHUB_WORKSPACE 'ci-input\gemini-consult.patch') -Algorithm SHA256).Hash.ToLower()
+        "base=$base","patch_sha256=$patchHash","runner=$env:RUNNER_OS","swift=$env:SWIFT_VERSION","target=$env:TARGET_TRIPLE","not_installable_without_verified_runtime_manifest=true" | Set-Content (Join-Path $candidate 'build-info.txt')
+        $hashes = Get-ChildItem $candidate -File -Recurse | Get-FileHash -Algorithm SHA256 | ForEach-Object {
+          $_.Hash.ToLower() + '  ' + [IO.Path]::GetRelativePath($candidate, $_.Path)
+        }
+        $hashes | Set-Content (Join-Path $candidate 'SHA256SUMS')
+    - uses: actions/upload-artifact@v4
+      with:
+        name: gemini-consult-windows-x64-candidate
+        path: GeminiConsultCandidate
+        retention-days: 1
+        if-no-files-found: error
+    - uses: actions/upload-artifact@v4
+      if: ${{ always() }}
+      with:
+        name: gemini-consult-isolated-ci-evidence
+        path: BridgeCI-Evidence
+        retention-days: 1
+        if-no-files-found: warn

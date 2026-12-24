@@ -1,0 +1,483 @@
+diff --git a/Integrations/EmbeddedDSH/host/gemini-consult.mjs b/Integrations/EmbeddedDSH/host/gemini-consult.mjs
+new file mode 100644
+--- /dev/null
++++ b/Integrations/EmbeddedDSH/host/gemini-consult.mjs
+@@ -0,0 +1,63 @@
++import { randomUUID } from 'node:crypto';
++
++// This is not a generic provider proxy. Only a unique, already configured Google
++// AI Studio connection and explicitly permitted Flash model may be used.
++const endpoint = 'https://generativelanguage.googleapis.com/v1beta/openai/';
++const models = ['gemini-3.5-flash-lite', 'gemini-2.5-flash-lite', 'gemini-2.5-flash'];
++const identity = /^BRIDGE_DSH_[A-F0-9]{24}$/;
++const failure = (code, status) => ({ ok: false, code,
++  ...(Number.isInteger(status) && status >= 100 && status <= 599 ? { status } : {}) });
++
++function selected(providers) {
++  const matches = Object.entries(providers ?? {}).filter(([id, cfg]) => {
++    if (!/^bridge-[a-f0-9]{20}$/.test(id) || cfg?.displayName?.trim() !== 'Google AI Studio' ||
++        cfg.api !== 'openai-completions' || !identity.test(cfg.apiKeyEnv)) return false;
++    // Exact URL (only optional trailing slash); no redirects/host supplied by caller.
++    return cfg.baseURL === endpoint || cfg.baseURL === endpoint.slice(0, -1);
++  });
++  if (matches.length !== 1) return undefined;
++  const [provider, cfg] = matches[0];
++  for (const preferred of models) {
++    const match = Array.isArray(cfg.models) && cfg.models.find(row => row?.id === preferred || row?.id === 'models/' + preferred);
++    if (match) return { provider, model: match.id };
++  }
++}
++
++export async function geminiConsult({ gateway, providers, signal }, payload) {
++  if (!payload || Object.keys(payload).sort().join(',') !== 'prompt,publicConfirmed' ||
++      payload.publicConfirmed !== true || typeof payload.prompt !== 'string' ||
++      !payload.prompt.trim() || Buffer.byteLength(payload.prompt, 'utf8') > 16000) {
++    return failure('gemini_invalid_prompt');
++  }
++  const route = selected(providers);
++  if (!route) return failure('gemini_config_missing_or_ambiguous');
++  if (signal?.aborted) return failure('gemini_cancelled');
++  const id = randomUUID();
++  const timeout = AbortSignal.timeout(35_000);
++  const cancelSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
++  const cancel = () => { void gateway.cancel({ id }).catch(() => {}); };
++  cancelSignal.addEventListener('abort', cancel, { once: true });
++  try {
++    await gateway.open({ id, ...route, request: {
++      model: route.model, messages: [{ role: 'user', content: payload.prompt }],
++      stream: false, max_tokens: 1024,
++    } }, cancelSignal);
++    cancelSignal.throwIfAborted();
++    const result = await gateway.next({ id });
++    if (!result?.done || typeof result.chunk !== 'string') return failure('gemini_invalid_completion');
++    const reply = JSON.parse(result.chunk);
++    const choice = reply.choices?.[0];
++    const text = choice?.message?.content;
++    if (typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > 32000 ||
++        choice.finish_reason !== 'stop' || choice.message?.tool_calls ||
++        reply.model !== route.model || typeof reply.id !== 'string') return failure('gemini_invalid_completion');
++    return { ok: true, model: route.model, text, completionID: reply.id };
++  } catch (error) {
++    // Do not relay provider exception text, which can include credentials or URLs.
++    if (cancelSignal.aborted) return failure(timeout.aborted ? 'gemini_timeout' : 'gemini_cancelled');
++    return failure('gemini_upstream_failed', error?.failure?.status);
++  } finally {
++    cancelSignal.removeEventListener('abort', cancel);
++    try { await gateway.cancel({ id }); } catch { /* original failure remains authoritative */ }
++  }
++}
+diff --git a/Integrations/EmbeddedDSH/host/gemini-consult.test.mjs b/Integrations/EmbeddedDSH/host/gemini-consult.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/Integrations/EmbeddedDSH/host/gemini-consult.test.mjs
+@@ -0,0 +1,105 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { geminiConsult } from './gemini-consult.mjs';
++
++const route = 'bridge-' + 'a'.repeat(20);
++const config = () => ({ [route]: {displayName: 'Google AI Studio',
++  api: 'openai-completions', apiKeyEnv: 'BRIDGE_DSH_' + 'B'.repeat(24),
++  baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai/',
++  models: [{id:'gemini-2.5-flash'}, {id:'models/gemini-2.5-flash-lite'}]} });
++const prompt = {prompt:'请只回复：GEMINI_API_TEST_OK',publicConfirmed:true};
++function fixture(next, open) {
++  const calls = [];
++  let stream;
++  const gateway = {
++    async open(payload, signal) { calls.push(['open',payload]);stream=payload;if(open) return open(payload,signal); },
++    async next(payload) { calls.push(['next',payload]);if(next) return next(payload);
++      return {done:true,chunk:JSON.stringify({id:'synthetic-receipt', model:stream.model,
++        choices:[{message:{content:'GEMINI_API_TEST_OK'},finish_reason:'stop'}]})}; },
++    async cancel(payload) { calls.push(['cancel',payload]); }
++  };
++  return {gateway,calls};
++}
++
++test('selects configured Flash Lite, no tools, key, arbitrary endpoint or store', async () => {
++  const {gateway,calls}=fixture();const providers=config();
++  const result=await geminiConsult({providers,gateway},prompt);
++  assert.deepEqual(result,{ok:true,model:'models/gemini-2.5-flash-lite',text:'GEMINI_API_TEST_OK',completionID:'synthetic-receipt'});
++  assert.equal(calls.length,3);
++  assert.equal(calls[0][1].provider,route);
++  assert.deepEqual(calls[0][1].request,{model:'models/gemini-2.5-flash-lite',messages:[{role:'user',content:prompt.prompt}],stream:false,max_tokens:1024});
++  assert.equal(calls[2][1].id,calls[0][1].id);
++  assert.deepEqual(providers,config());
++});
++for(const [name, mutate] of [
++ ['wrong URL', p=>p[route].baseURL='https://evil.example/'],
++ ['wrong scheme', p=>p[route].baseURL='http://generativelanguage.googleapis.com/v1beta/openai/'],
++ ['query string',p=>p[route].baseURL+='?key=evil'],
++ ['wrong provider name',p=>p[route].displayName='Not Google AI Studio'],
++ ['missing credential reference',p=>delete p[route].apiKeyEnv],
++ ['noauth reference',p=>p[route].apiKeyEnv='BRIDGE_DSH_NOAUTH_'+ 'B'.repeat(24)],
++ ['wrong protocol',p=>p[route].api='openai-responses'],
++ ['non-Flash model',p=>p[route].models=[{id:'gemini-2.5-pro'}]],
++ ['ambiguous configuration',p=>p['bridge-'+'c'.repeat(20)]={...p[route]}],
++]) test('rejects '+name, async()=> {
++ const providers=config();mutate(providers);const {gateway,calls}=fixture();
++ assert.deepEqual(await geminiConsult({gateway,providers},prompt),{ok:false,code:'gemini_config_missing_or_ambiguous'});
++ assert.equal(calls.length,0);
++});
++for (const bad of [{prompt:'abc',publicConfirmed:false},{prompt:'',publicConfirmed:true},
++       {prompt:'x'.repeat(16001),publicConfirmed:true},{...prompt,baseURL:'https://evil.example'}]) {
++ test('rejects invalid prompt or extra argument '+JSON.stringify(Object.keys(bad)),async()=>{
++   const {gateway,calls}=fixture();assert.equal((await geminiConsult({gateway,providers:config()},bad)).code,'gemini_invalid_prompt');
++   assert.equal(calls.length,0);
++ });
++}
++test('upstream status retained; raw error and secret omitted; stream cancelled',async()=>{
++ const {gateway,calls}=fixture(()=>{throw {failure:{status:400,message:'sensitive-secret'}}});
++ const result=await geminiConsult({gateway,providers:config()},prompt);
++ assert.deepEqual(result,{ok:false,code:'gemini_upstream_failed',status:400});assert.ok(calls.some(c=>c[0]==='cancel'));
++});
++test('nonterminal or malformed reply is not reported as successful',async()=>{
++ const {gateway}=fixture(()=>({done:false,chunk:'partial'}));
++ assert.equal((await geminiConsult({gateway,providers:config()},prompt)).code,'gemini_invalid_completion');
++});
++test('abort does not call provider',async()=>{
++ const c=new AbortController();c.abort();const {gateway,calls}=fixture();
++ assert.equal((await geminiConsult({gateway,providers:config(),signal:c.signal},prompt)).code,'gemini_cancelled');
++ assert.equal(calls.length,0);
++});
++test('allowlist falls back only to configured Flash',async()=>{
++ const p=config();p[route].models=[{id:'gemini-2.5-flash'}];const {gateway}=fixture();
++ assert.equal((await geminiConsult({gateway,providers:p},prompt)).model,'gemini-2.5-flash');
++});
++test('malformed model list fails without external calls',async()=>{
++ const p=config();p[route].models={id:'gemini-2.5-flash'};const {gateway,calls}=fixture();
++ assert.equal((await geminiConsult({gateway,providers:p},prompt)).code,'gemini_config_missing_or_ambiguous');
++ assert.equal(calls.length,0);
++});
++test('aborting an active request cancels provider stream',async()=>{
++ const c=new AbortController();let rejectNext;let startedNext;
++ const started=new Promise(resolve=>{startedNext=resolve});
++ const {gateway,calls}=fixture(()=>new Promise((_resolve,reject)=>{rejectNext=reject;startedNext()}));
++ const original=gateway.cancel;
++ gateway.cancel=async p=>{rejectNext?.(new DOMException('Aborted','AbortError'));return original(p)};
++ const pending=geminiConsult({gateway,providers:config(),signal:c.signal},prompt);
++ await started;c.abort();
++ assert.equal((await pending).code,'gemini_cancelled');
++ assert.ok(calls.some(c=>c[0]==='cancel'));
++});
++test('prioritizes verified provider raw 3.5 Flash Lite ID over 2.5 Flash Lite',async()=>{
++ const p=config();p[route].models.push({id:'models/gemini-3.5-flash-lite'});const {gateway,calls}=fixture();
++ const result=await geminiConsult({gateway,providers:p},prompt);
++ assert.equal(result.model,'models/gemini-3.5-flash-lite');
++ assert.equal(calls[0][1].provider,route);
++ // ServiceExistingProviders -> GatewayChat expects provider and raw model, not gateway aliases.
++ assert.equal(calls[0][1].model,'models/gemini-3.5-flash-lite');
++ assert.equal(calls[0][1].request.model,'models/gemini-3.5-flash-lite');
++});
++test('gateway aliases are not accepted as internal models or arbitrary caller input',async()=>{
++ const p=config();p[route].models=[{id:'builtin/'+route+'/models/gemini-3.5-flash-lite'}];
++ const {gateway,calls}=fixture();
++ assert.equal((await geminiConsult({gateway,providers:p},prompt)).code,'gemini_config_missing_or_ambiguous');
++ assert.equal((await geminiConsult({gateway,providers:config()},{...prompt,model:'builtin/'+route+'/models/gemini-3.5-flash-lite'})).code,'gemini_invalid_prompt');
++ assert.equal(calls.length,0);
++});
+diff --git a/Integrations/EmbeddedDSH/host/provider-actions.mjs b/Integrations/EmbeddedDSH/host/provider-actions.mjs
+--- a/Integrations/EmbeddedDSH/host/provider-actions.mjs
++++ b/Integrations/EmbeddedDSH/host/provider-actions.mjs
+@@ -8,6 +8,7 @@
+ import { providerSessionSymbol } from './provider-session.mjs';
+ import { validateSettingsWrite } from './client-settings.mjs';
+ import { GatewayChat } from './gateway-chat.mjs';
++import { geminiConsult } from './gemini-consult.mjs';
+ import { LlmError } from '@deepseek-ai/dsh-llm';
+ 
+ async function gatewayResult(operation) {
+@@ -61,6 +62,12 @@
+     if (action.startsWith('provider.')) return this.shared.call(action, payload, signal);
+     if (action.startsWith('connections.')) return this.connections.call(action, payload);
+     switch (action) {
++      case 'gemini.consult': {
++        let providers;
++        try { providers = this.settings.namespace().value.providers; }
++        catch { return { ok: false, code: 'gemini_config_unavailable' }; }
++        return geminiConsult({ gateway: this.gateway, providers, signal }, payload);
++      }
+       case 'status': return { ready: true, engineVersion: '0.2.2-rc.5', providerOnly: true };
+       case 'configuration.status': return { models: this.activation.get('models') };
+       case 'runtime.applyWhenIdle': {
+diff --git a/Packages/BridgeCore/Sources/BridgeMCP/MCPGeminiConsult.swift b/Packages/BridgeCore/Sources/BridgeMCP/MCPGeminiConsult.swift
+new file mode 100644
+--- /dev/null
++++ b/Packages/BridgeCore/Sources/BridgeMCP/MCPGeminiConsult.swift
+@@ -0,0 +1,58 @@
++import Foundation
++import MCP
++
++public struct MCPGeminiConsultResult: Codable, Sendable {
++  public let ok: Bool
++  public let model: String?
++  public let text: String?
++  public let completionID: String?
++  public let code: String?
++  public let status: Int?
++
++  public init(ok: Bool, model: String? = nil, text: String? = nil,
++    completionID: String? = nil, code: String? = nil, status: Int? = nil) {
++    self.ok = ok
++    self.model = model
++    self.text = text
++    self.completionID = completionID
++    self.code = code
++    self.status = status
++  }
++}
++
++extension MCPServiceToolCatalog {
++  static let geminiConsult = Tool(
++    name: MCPServiceToolName.geminiConsult.rawValue,
++    title: "Consult Google Gemini",
++    description: "Ask the configured Google AI Studio Flash model for a second opinion. Sends only the explicit prompt externally to Google. Never send private project data, credentials, documents or research results without explicit authorization. No files or agent tools are accessed.",
++    inputSchema: objectSchema(properties: [
++      "prompt": stringSchema,
++      "public_confirmed": boolSchema,
++    ], required: ["prompt", "public_confirmed"]),
++    annotations: Tool.Annotations(readOnlyHint: false, destructiveHint: false,
++      idempotentHint: false, openWorldHint: true)
++  )
++}
++
++extension MCPServiceToolDispatcher {
++  func callGeminiConsult(_ arguments: [String: Value]?) async throws -> CallTool.Result {
++    let values = try StrictToolArguments(arguments, allowed: ["prompt", "public_confirmed"],
++      required: ["prompt", "public_confirmed"])
++    let prompt = try values.requiredText("prompt", maximumUTF8Bytes: 16_000)
++    guard try values.requiredBoolean("public_confirmed") else {
++      throw MCPError.invalidParams("Explicit public prompt confirmation is required.")
++    }
++    let deadline = clock.now.advanced(by: .seconds(40))
++    let result = try await withToolDeadline(until: deadline) {
++      try await service.serviceGeminiConsult(prompt: prompt, deadline: deadline)
++    }
++    return try resultEncoder.encode(result, isError: !result.ok)
++  }
++}
++
++extension BridgeMCPServiceAPI {
++  public func serviceGeminiConsult(prompt: String, deadline: ContinuousClock.Instant) async throws
++    -> MCPGeminiConsultResult {
++    MCPGeminiConsultResult(ok: false, code: "gemini_unavailable")
++  }
++}
+diff --git a/Packages/BridgeCore/Sources/BridgeMCP/MCPServiceToolCatalog.swift b/Packages/BridgeCore/Sources/BridgeMCP/MCPServiceToolCatalog.swift
+--- a/Packages/BridgeCore/Sources/BridgeMCP/MCPServiceToolCatalog.swift
++++ b/Packages/BridgeCore/Sources/BridgeMCP/MCPServiceToolCatalog.swift
+@@ -23,6 +23,7 @@
+   case indexAgentNativeSession = "index_agent_native_session"
+   case renameAgentNativeSession = "rename_agent_native_session"
+   case deleteAgentNativeSession = "delete_agent_native_session"
++  case geminiConsult = "gemini_consult"
+   case listModels = "list_models"
+   case listAgentModels = "list_agent_models"
+   case listSkills = "list_skills"
+@@ -60,6 +61,7 @@
+   case nativeSessionDirectory
+   case fileTransfer
+   case projectPlan
++  case consultation
+ }
+ 
+ struct MCPServiceToolContract: Sendable {
+@@ -74,13 +76,13 @@
+ }
+ 
+ public struct MCPServiceToolCatalog: Sendable {
+-  public static let contractVersion = "1.7.0"
++  public static let contractVersion = "1.8.0"
+ 
+   public let definitions: [Tool]
+ 
+-  public init(exposureMode: MCPServiceExposureMode) {
++  public init(exposureMode: MCPServiceExposureMode, clientID: MCPClientID = .chatGPT) {
+     definitions = Self.contracts
+-      .filter { $0.isExposed(in: exposureMode) }
++      .filter { $0.isExposed(in: exposureMode) && ($0.route != .consultation || clientID == .chatGPT) }
+       .map { contract in
+         var definition = contract.definition
+         if contract.route == .fileTransfer {
+@@ -115,6 +117,7 @@
+     contract(.cancelFileUpload, cancelFileUpload, exposure: .full, route: .fileTransfer),
+     contract(.readFileChunk, readFileChunk, exposure: .full, route: .fileTransfer),
+     contract(.bridgeStatus, bridgeStatus, exposure: .readOnly, route: .readOnly),
++    contract(.geminiConsult, geminiConsult, exposure: .full, route: .consultation),
+     contract(.listProjects, listProjects, exposure: .readOnly, route: .readOnly),
+     contract(.listAgents, listAgents, exposure: .readOnly, route: .readOnly),
+     contract(.getProject, getProject, exposure: .readOnly, route: .readOnly),
+diff --git a/Packages/BridgeCore/Sources/BridgeMCP/MCPServiceToolDispatcher.swift b/Packages/BridgeCore/Sources/BridgeMCP/MCPServiceToolDispatcher.swift
+--- a/Packages/BridgeCore/Sources/BridgeMCP/MCPServiceToolDispatcher.swift
++++ b/Packages/BridgeCore/Sources/BridgeMCP/MCPServiceToolDispatcher.swift
+@@ -91,6 +91,9 @@
+   ) async throws -> CallTool.Result {
+     guard let contract = MCPServiceToolCatalog.contract(named: parameters.name) else {
+       throw MCPError.invalidParams("Unknown tool name.")
++    }
++    if contract.route == .consultation, clientID != .chatGPT {
++      return try encodeInvalidParameters("Consultation is only available to the ChatGPT client.")
+     }
+     if contract.route == .task, !(await delegationEnabled()) {
+       return try resultEncoder.encode(
+@@ -194,6 +197,8 @@
+       return try await callDirect(contract.name, arguments: arguments)
+     case .nativeSessionDirectory:
+       return try await callNativeSessionDirectory(contract.name, arguments: arguments)
++    case .consultation:
++      return try await callGeminiConsult(arguments)
+     case .projectPlan:
+       return try await callProjectPlan(contract.name, arguments: arguments)
+     }
+diff --git a/Packages/BridgeCore/Sources/BridgeMCP/MCPServiceServerFactory.swift b/Packages/BridgeCore/Sources/BridgeMCP/MCPServiceServerFactory.swift
+--- a/Packages/BridgeCore/Sources/BridgeMCP/MCPServiceServerFactory.swift
++++ b/Packages/BridgeCore/Sources/BridgeMCP/MCPServiceServerFactory.swift
+@@ -21,7 +21,7 @@
+     precondition(!appVersion.isEmpty)
+     self.appVersion = appVersion
+     self.activity = activity
+-    catalog = MCPServiceToolCatalog(exposureMode: exposureMode)
++    catalog = MCPServiceToolCatalog(exposureMode: exposureMode, clientID: clientID)
+     dispatcher = MCPServiceToolDispatcher(
+       service: service,
+       exposureMode: exposureMode,
+@@ -57,6 +57,7 @@
+           guard access.allowsTool(tool.name),
+             let contract = MCPServiceToolCatalog.contract(named: tool.name)
+           else { return false }
++          guard contract.route != .consultation || dispatcher.clientID == .chatGPT else { return false }
+           return delegation || contract.route != .task
+         })
+     }
+diff --git a/Packages/BridgeCore/Sources/BridgeMCP/BridgeMCPServiceAPI.swift b/Packages/BridgeCore/Sources/BridgeMCP/BridgeMCPServiceAPI.swift
+--- a/Packages/BridgeCore/Sources/BridgeMCP/BridgeMCPServiceAPI.swift
++++ b/Packages/BridgeCore/Sources/BridgeMCP/BridgeMCPServiceAPI.swift
+@@ -5,6 +5,9 @@
+   case full
+ }
+ public protocol BridgeMCPServiceAPI: Sendable {
++  func serviceGeminiConsult(prompt: String, deadline: ContinuousClock.Instant) async throws
++    -> MCPGeminiConsultResult
++
+   func serviceImportChatFile(
+     _ request: MCPChatFileImportRequest,
+     invocationContext: MCPInvocationContext,
+diff --git a/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication.swift b/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication.swift
+--- a/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication.swift
++++ b/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication.swift
+@@ -21,6 +21,7 @@
+ }
+ 
+ public actor BridgeServiceApplication: BridgeMCPServiceAPI {
++  var geminiConsultHandler: (@Sendable (String, ContinuousClock.Instant) async throws -> MCPGeminiConsultResult)?
+   let appVersion: String
+   let gitStatusCache = ProjectGitStatusCache()
+   let projects: ServiceProjectService
+diff --git a/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication+GeminiConsult.swift b/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication+GeminiConsult.swift
+new file mode 100644
+--- /dev/null
++++ b/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication+GeminiConsult.swift
+@@ -0,0 +1,18 @@
++import BridgeMCP
++import Foundation
++
++extension BridgeServiceApplication {
++  package func setGeminiConsultHandler(
++    _ handler: @escaping @Sendable (String, ContinuousClock.Instant) async throws -> MCPGeminiConsultResult
++  ) {
++    geminiConsultHandler = handler
++  }
++
++  public func serviceGeminiConsult(prompt: String, deadline: ContinuousClock.Instant) async throws
++    -> MCPGeminiConsultResult {
++    guard let handler = geminiConsultHandler else {
++      return MCPGeminiConsultResult(ok: false, code: "gemini_unavailable")
++    }
++    return try await handler(prompt, deadline)
++  }
++}
+diff --git a/Packages/BridgeCore/Sources/BridgeServiceHost/ServiceComposition.swift b/Packages/BridgeCore/Sources/BridgeServiceHost/ServiceComposition.swift
+--- a/Packages/BridgeCore/Sources/BridgeServiceHost/ServiceComposition.swift
++++ b/Packages/BridgeCore/Sources/BridgeServiceHost/ServiceComposition.swift
+@@ -246,6 +246,22 @@
+       workbench: embeddedDSH, dataRoot: embeddedDSHRoot,
+       resourceRoot: configuration.providerResourceRoot)
+     await embeddedDSH.attachProviders(existingProviders)
++    await application.setGeminiConsultHandler { [existingProviders] prompt, deadline in
++      do {
++        let remaining = ContinuousClock().now.duration(to: deadline)
++        guard remaining > .zero else { return MCPGeminiConsultResult(ok: false, code: "gemini_timeout") }
++        let value = try await existingProviders.call(
++          "gemini.consult", payload: .object([
++            "prompt": .string(prompt), "publicConfirmed": .bool(true),
++          ]), timeout: remaining)
++        return try JSONDecoder().decode(MCPGeminiConsultResult.self, from: value.encodedData())
++      } catch is CancellationError {
++        throw CancellationError()
++      } catch {
++        // Never propagate raw provider failures through MCP generic-error logging.
++        return MCPGeminiConsultResult(ok: false, code: "gemini_provider_unavailable")
++      }
++    }
+     let applicationMode = ServiceApplicationModeController(
+       settings: settings, application: application, embeddedDSH: embeddedDSH)
+     try await applicationMode.initialize()
+diff --git a/Packages/BridgeCore/Sources/BridgeMCP/HTTP/MCPHTTPResponseDeadline.swift b/Packages/BridgeCore/Sources/BridgeMCP/HTTP/MCPHTTPResponseDeadline.swift
+--- a/Packages/BridgeCore/Sources/BridgeMCP/HTTP/MCPHTTPResponseDeadline.swift
++++ b/Packages/BridgeCore/Sources/BridgeMCP/HTTP/MCPHTTPResponseDeadline.swift
+@@ -5,6 +5,9 @@
+     guard let call = try? JSONDecoder().decode(ToolCall.self, from: body),
+       call.method == "tools/call"
+     else { return defaultDuration }
++    if call.params?.name == MCPServiceToolName.geminiConsult.rawValue {
++      return max(defaultDuration, .seconds(50))
++    }
+     if call.params?.name == MCPServiceToolName.importChatFile.rawValue {
+       return max(defaultDuration, .seconds(70))
+     }
+diff --git a/Packages/BridgeCore/Package.swift b/Packages/BridgeCore/Package.swift
+--- a/Packages/BridgeCore/Package.swift
++++ b/Packages/BridgeCore/Package.swift
+@@ -203,6 +203,7 @@
+       ],
+       resources: [.copy("Resources/FileTransfer")]
+     ),
++    .testTarget(name: "BridgeGeminiConsultTests", dependencies: ["BridgeMCP", .product(name: "MCP", package: "swift-sdk")]),
+     .target(
+       name: "BridgeTunnel",
+       dependencies: [
+diff --git a/Packages/BridgeCore/Tests/BridgeGeminiConsultTests/BridgeGeminiConsultTests.swift b/Packages/BridgeCore/Tests/BridgeGeminiConsultTests/BridgeGeminiConsultTests.swift
+new file mode 100644
+--- /dev/null
++++ b/Packages/BridgeCore/Tests/BridgeGeminiConsultTests/BridgeGeminiConsultTests.swift
+@@ -0,0 +1,30 @@
++import BridgeMCP
++import Foundation
++import MCP
++import XCTest
++
++final class BridgeGeminiConsultTests: XCTestCase {
++  func testCatalogOnlyFullChatGPT() {
++    let name = MCPServiceToolName.geminiConsult.rawValue
++    func names(_ mode: MCPServiceExposureMode, _ client: MCPClientID) -> [String] {
++      MCPServiceToolCatalog(exposureMode: mode, clientID: client).definitions.map(\.name)
++    }
++    XCTAssertTrue(names(.full, .chatGPT).contains(name))
++    XCTAssertFalse(names(.readOnly, .chatGPT).contains(name))
++    XCTAssertFalse(names(.full, .gemini).contains(name))
++    XCTAssertFalse(names(.full, .qwenStudio).contains(name))
++    XCTAssertFalse(names(.full, MCPClientID(rawValue: "untrusted.client")).contains(name))
++    XCTAssertTrue(names(.full, .gemini).contains(MCPServiceToolName.bridgeStatus.rawValue))
++  }
++
++  func testMCPResultEncodingMatchesBridgePayload() throws {
++    let data = Data(#"{"ok":true,"text":"SYNTHETIC_TEST_ONLY","model":"models/gemini-3.5-flash-lite","completionID":"synthetic"}"#.utf8)
++    let decoded = try JSONDecoder().decode(MCPGeminiConsultResult.self, from: data)
++    XCTAssertTrue(decoded.ok)
++    XCTAssertEqual(decoded.model, "models/gemini-3.5-flash-lite")
++    XCTAssertEqual(decoded.text, "SYNTHETIC_TEST_ONLY")
++    XCTAssertEqual(decoded.completionID, "synthetic")
++    let result = try MCPToolResultEncoder().encode(decoded, isError: !decoded.ok)
++    XCTAssertNotEqual(result.isError, true)
++  }
++}
