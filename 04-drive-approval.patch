@@ -1,0 +1,249 @@
+diff --git a/Packages/BridgeCore/Sources/BridgeDesktopShell/WindowsSettingsModel.swift b/Packages/BridgeCore/Sources/BridgeDesktopShell/WindowsSettingsModel.swift
+index 256bc5b..e8c4d5d 100644
+--- a/Packages/BridgeCore/Sources/BridgeDesktopShell/WindowsSettingsModel.swift
++++ b/Packages/BridgeCore/Sources/BridgeDesktopShell/WindowsSettingsModel.swift
+@@ -74,7 +74,7 @@
+           fastModeEnabled: false,
+           directApprovalValues: WindowsSettingsModel.approvalValues,
+           selectedDirectApprovalIndex: 0,
+-          taskStartApprovalValues: WindowsSettingsModel.approvalValues,
++          taskStartApprovalValues: WindowsSettingsModel.taskApprovalValues,
+           selectedTaskStartApprovalIndex: 0,
+           customInstructions: "",
+           savePreferencesEnabled: false,
+@@ -93,6 +93,11 @@
+ 
+     nonisolated static let accessValues = ["request-approval", "auto-review", "full-access"]
+     nonisolated static let approvalValues = ["require", "auto"]
++    #if os(Windows)
++      nonisolated static let taskApprovalValues = approvalValues + ["chatgpt-drive"]
++    #else
++      nonisolated static let taskApprovalValues = approvalValues
++    #endif
+ 
+     func refresh(forceModelRefresh: Bool = false, includeModelCatalog: Bool = true) async {
+       guard !busy else { return }
+@@ -239,7 +244,7 @@
+     }
+ 
+     private func setApprovalMode(_ mode: String, direct: Bool) async {
+-      guard Self.approvalValues.contains(mode), connectionState == .connected, !busy else { return }
++      guard (direct ? Self.approvalValues : Self.taskApprovalValues).contains(mode), connectionState == .connected, !busy else { return }
+       busy = true
+       statusText = "正在保存审批设置…"
+       publishDisplay()
+@@ -274,7 +279,7 @@
+       }
+       let accessIndex = current.flatMap { Self.accessValues.firstIndex(of: $0.accessMode) }
+       let directIndex = Self.approvalValues.firstIndex(of: directMode)
+-      let taskIndex = Self.approvalValues.firstIndex(of: taskStartMode)
++      let taskIndex = Self.taskApprovalValues.firstIndex(of: taskStartMode)
+       let modelOptions = models.map { model in
+         BridgeDesktopModelOption(
+           modelID: model.modelID,
+@@ -298,7 +303,7 @@
+         fastModeEnabled: current?.fastModeEnabled ?? false,
+         directApprovalValues: Self.approvalValues,
+         selectedDirectApprovalIndex: directIndex,
+-        taskStartApprovalValues: Self.approvalValues,
++        taskStartApprovalValues: Self.taskApprovalValues,
+         selectedTaskStartApprovalIndex: taskIndex,
+         customInstructions: instructions,
+         savePreferencesEnabled: connectionState == .connected && !busy && current != nil,
+diff --git a/Packages/BridgeCore/Sources/BridgeDesktopUI/BridgeDesktopPresentation.swift b/Packages/BridgeCore/Sources/BridgeDesktopUI/BridgeDesktopPresentation.swift
+index e71924e..c41e5e9 100644
+--- a/Packages/BridgeCore/Sources/BridgeDesktopUI/BridgeDesktopPresentation.swift
++++ b/Packages/BridgeCore/Sources/BridgeDesktopUI/BridgeDesktopPresentation.swift
+@@ -33,7 +33,8 @@ public enum BridgeDesktopPresentation {
+   }
+ 
+   public static func approvalModeTitle(_ value: String) -> String {
+-    value == "auto" ? "自动" : "每次询问"
++    if value == "chatgpt-drive" { return "仅 ChatGPT · D:/ · Codex 和 DSH 桌面自动启动" }
++    return value == "auto" ? "自动" : "每次询问"
+   }
+ 
+   public static func agentPermissionOptions(
+diff --git a/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication+Approvals.swift b/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication+Approvals.swift
+index 76f2690..d6cd7bb 100644
+--- a/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication+Approvals.swift
++++ b/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication+Approvals.swift
+@@ -59,9 +59,38 @@ extension BridgeServiceApplication {
+     deadline: ContinuousClock.Instant
+   ) async throws {
+     try Self.checkDeadline(deadline)
++    #if os(Windows)
++      if mode == .chatGPTDrive {
++        let roots = try await projects.projects().filter { $0.root.canonicalPath == "D:/" }
++        guard roots.count == 1, let project = roots.first,
++          let binding = ServiceTaskStartApprovalMode.driveBinding(project)
++        else { throw ServiceStoreError.invalidArgument("project.root") }
++        try project.root.validateCurrentIdentity()
++        try await settings.set(binding, for: .taskStartApprovalMode)
++        return
++      }
++    #endif
+     try await settings.setTaskStartApprovalMode(mode)
+   }
+ 
++  func shouldAutoStart(_ task: ServiceTaskRecord, reused: Bool) async throws -> Bool {
++    switch try await settings.taskStartApprovalMode() {
++    case .require: return false
++    case .auto: return true
++    #if os(Windows)
++      case .chatGPTDrive:
++        guard let project = try await projects.project(id: task.projectID),
++          let binding = try await settings.string(for: .taskStartApprovalMode),
++          ServiceTaskStartApprovalMode.permitsDriveStart(
++            binding: binding, project: project, source: task.source,
++            client: task.sourceClientID, provider: task.providerID, reused: reused),
++          (try? project.root.validateCurrentIdentity()) != nil
++        else { return false }
++        return true
++    #endif
++    }
++  }
++
+   public func serviceProjectWriteConcurrency(
+     deadline: ContinuousClock.Instant
+   ) async throws -> Int {
+diff --git a/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication+TaskQueue.swift b/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication+TaskQueue.swift
+index 98efc5c..5e7ae95 100644
+--- a/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication+TaskQueue.swift
++++ b/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication+TaskQueue.swift
+@@ -89,7 +89,7 @@ extension BridgeServiceApplication {
+       }
+       do {
+         if admitted.requiresLocalStartApproval {
+-          if try await settings.taskStartApprovalMode() == .auto {
++          if try await shouldAutoStart(admitted, reused: false) {
+             try await approveAndStartTask(admitted.id, automatically: true)
+           }
+         } else {
+diff --git a/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication+TaskSubmission.swift b/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication+TaskSubmission.swift
+index b5f0e82..6ab49e1 100644
+--- a/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication+TaskSubmission.swift
++++ b/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication+TaskSubmission.swift
+@@ -101,11 +101,11 @@ extension BridgeServiceApplication {
+           startInBackground: true
+         )
+       } else if embeddedDSHSubagent == nil,
+-        try await settings.taskStartApprovalMode() == .auto,
+         let submitted = try await tasks.task(id: result.task.id),
+         submitted.state.status == .awaitingLocalApproval,
+         !submitted.isQueued,
+-        submitted.requiresLocalStartApproval
++        submitted.requiresLocalStartApproval,
++        try await shouldAutoStart(submitted, reused: result.reusedExistingTask)
+       {
+         try await approveAndStartTask(
+           submitted.id,
+diff --git a/Packages/BridgeCore/Sources/BridgeServiceCore/ServiceSettings.swift b/Packages/BridgeCore/Sources/BridgeServiceCore/ServiceSettings.swift
+index 77b87d6..4e1c847 100644
+--- a/Packages/BridgeCore/Sources/BridgeServiceCore/ServiceSettings.swift
++++ b/Packages/BridgeCore/Sources/BridgeServiceCore/ServiceSettings.swift
+@@ -13,6 +13,25 @@ public enum ServiceDirectApprovalMode: String, Codable, CaseIterable, Sendable {
+ public enum ServiceTaskStartApprovalMode: String, Codable, CaseIterable, Sendable {
+   case require
+   case auto
++  #if os(Windows)
++    case chatGPTDrive = "chatgpt-drive"
++
++    // One persisted value binds consent to the registered project and physical root.
++    package static func driveBinding(_ project: ServiceProjectRecord) -> String? {
++      let root = project.root
++      guard root.canonicalPath == "D:/" else { return nil }
++      return "\(chatGPTDrive.rawValue)|\(project.id.rawValue)|\(root.device)|\(root.inode)"
++    }
++
++    package static func permitsDriveStart(
++      binding: String, project: ServiceProjectRecord, source: ServiceTaskSource,
++      client: String, provider: String, reused: Bool
++    ) -> Bool {
++      !reused && source == .mcpClient && client == "openai.chatgpt"
++        && (provider == "codex" || provider == "deepseek-harness-desktop")
++        && binding == driveBinding(project)
++    }
++  #endif
+ }
+ 
+ public enum ServiceSettingKey: String, CaseIterable, Sendable {
+@@ -230,6 +249,11 @@ public actor ServiceSettings {
+ 
+   public func taskStartApprovalMode() async throws -> ServiceTaskStartApprovalMode {
+     guard let value = try await string(for: .taskStartApprovalMode) else { return .require }
++    #if os(Windows)
++      if value.hasPrefix(ServiceTaskStartApprovalMode.chatGPTDrive.rawValue + "|") {
++        return .chatGPTDrive
++      }
++    #endif
+     guard let mode = ServiceTaskStartApprovalMode(rawValue: value) else {
+       throw ServiceStoreError.corruptRecord
+     }
+@@ -237,6 +261,9 @@ public actor ServiceSettings {
+   }
+ 
+   public func setTaskStartApprovalMode(_ mode: ServiceTaskStartApprovalMode) async throws {
++    #if os(Windows)
++      guard mode != .chatGPTDrive else { throw ServiceStoreError.invalidArgument("project.root") }
++    #endif
+     try await set(mode.rawValue, for: .taskStartApprovalMode)
+   }
+ 
+diff --git a/Packages/BridgeCore/Tests/BridgeVolumeRootRegressionTests/BridgeVolumeRootRegressionTests.swift b/Packages/BridgeCore/Tests/BridgeVolumeRootRegressionTests/BridgeVolumeRootRegressionTests.swift
+index c1be251..49e6e1b 100644
+--- a/Packages/BridgeCore/Tests/BridgeVolumeRootRegressionTests/BridgeVolumeRootRegressionTests.swift
++++ b/Packages/BridgeCore/Tests/BridgeVolumeRootRegressionTests/BridgeVolumeRootRegressionTests.swift
+@@ -26,6 +26,52 @@ final class BridgeVolumeRootRegressionTests: XCTestCase, @unchecked Sendable {
+   }
+ 
+   #if os(Windows)
++    func testScopedDriveStartMatchesOnlyApprovedSourceAndProject() throws {
++      func record(_ id: String, path: String = "D:/", device: UInt64 = 11, inode: UInt64 = 29) throws -> ServiceProjectRecord {
++        let date = Date()
++        return try ServiceProjectRecord(
++          id: ProjectID(rawValue: id), name: "fixture",
++          root: ServiceRootIdentity(canonicalPath: path, device: device, inode: inode),
++          createdAt: date, updatedAt: date)
++      }
++      let project = try record("prj-abc")
++      let binding = try XCTUnwrap(ServiceTaskStartApprovalMode.driveBinding(project))
++      func allowed(_ value: ServiceProjectRecord, client: String = "openai.chatgpt",
++                   source: ServiceTaskSource = .mcpClient, provider: String = "codex",
++                   reused: Bool = false) -> Bool {
++        ServiceTaskStartApprovalMode.permitsDriveStart(
++          binding: binding, project: value, source: source, client: client, provider: provider, reused: reused)
++      }
++      XCTAssertTrue(allowed(project))
++      XCTAssertTrue(allowed(project, provider: "deepseek-harness-desktop"))
++      XCTAssertFalse(allowed(project, provider: "deepseek-harness"))
++      XCTAssertFalse(allowed(project, provider: "other"))
++      XCTAssertFalse(allowed(project, client: "google.gemini"))
++      XCTAssertFalse(allowed(project, source: .macOSApp))
++      XCTAssertFalse(allowed(project, reused: true))
++      XCTAssertFalse(allowed(try record("prj-other")))
++      XCTAssertFalse(allowed(try record("prj-abc", path: "D:/sub")))
++      XCTAssertFalse(allowed(try record("prj-abc", path: "C:/")))
++      XCTAssertFalse(allowed(try record("prj-abc", device: 12)))
++      XCTAssertFalse(allowed(try record("prj-abc", inode: 30)))
++    }
++
++    func testDrivePolicyPersistenceAndReset() async throws {
++      let db = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".sqlite")
++      let settings = ServiceSettings(store: try SimpleServiceStore(path: db.path))
++      let initial = try await settings.taskStartApprovalMode()
++      XCTAssertEqual(initial, .require)
++      try await settings.set("chatgpt-drive|prj-abc|11|29", for: .taskStartApprovalMode)
++      let reopened = ServiceSettings(store: try SimpleServiceStore(path: db.path))
++      let mode = try await reopened.taskStartApprovalMode()
++      let direct = try await reopened.directApprovalMode()
++      XCTAssertEqual(mode, .chatGPTDrive)
++      XCTAssertEqual(direct, .require)
++      try await reopened.setTaskStartApprovalMode(.require)
++      let reset = try await reopened.taskStartApprovalMode()
++      XCTAssertEqual(reset, .require)
++    }
++
+     func testIPCAbsoluteRootURLPreservesPathAndRejectsAliases() throws {
+       for raw in ["D:\\", "D:/", "d:/"] {
+         let url = try BridgeServiceRequestController.absoluteDirectoryURL(raw)
