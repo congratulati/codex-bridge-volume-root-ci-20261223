@@ -1,0 +1,201 @@
+diff --git a/Packages/BridgeCore/Package.swift b/Packages/BridgeCore/Package.swift
+index 1413226..e0e90a1 100644
+--- a/Packages/BridgeCore/Package.swift
++++ b/Packages/BridgeCore/Package.swift
+@@ -509,7 +509,7 @@ let package = Package(
+     ),
+     .testTarget(
+       name: "BridgeVolumeRootRegressionTests",
+-      dependencies: ["BridgeAgentCore", "BridgeSecurity", "BridgeServiceCore", "BridgeDomain", "BridgeServiceHost"]
++      dependencies: ["BridgeAgentCore", "BridgeSecurity", "BridgeServiceCore", "BridgeDomain", "BridgeServiceHost", "BridgeDeepSeekHarnessDesktop"]
+     ),
+     
+   ] + macOSOnlyTargets + linuxOnlyTargets
+diff --git a/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/DeepSeekHarnessDesktopController.swift b/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/DeepSeekHarnessDesktopController.swift
+index d730f4e..1e644b6 100644
+--- a/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/DeepSeekHarnessDesktopController.swift
++++ b/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/DeepSeekHarnessDesktopController.swift
+@@ -1,6 +1,10 @@
+ import BridgeACP
+ import BridgeAgentCore
++import BridgeSecurity
+ import Foundation
++#if os(Windows)
++  import WinSDK
++#endif
+ 
+ public actor DeepSeekHarnessDesktopController: DeepSeekHarnessDesktopControlling {
+   let configuration: DeepSeekHarnessDesktopConfiguration
+@@ -53,6 +57,26 @@ public actor DeepSeekHarnessDesktopController: DeepSeekHarnessDesktopControlling
+     if let old = clients.removeValue(forKey: installation.id) { await old.close() }
+   }
+ 
++  // DSH calls recursive mkdir(cwd), which fails with EPERM on a Windows drive root.
++  // Use an existing, separately provisioned directory. Never create one during discovery.
++  package static func sessionPath(_ project: String) throws -> String {
++    #if os(Windows)
++      if let drive = RegisteredRoot.canonicalWindowsDriveRoot(project) {
++        let root = try RegisteredRoot(capturing: URL(fileURLWithPath: drive, isDirectory: true))
++        let name = "BridgeWorkspace-DSH"
++        let (handle, info) = try WindowsSecureFile.openResolving(
++          rootPath: drive, components: [name], desiredAccess: 0,
++          creationDisposition: DWORD(OPEN_EXISTING), finalIsDirectory: true)
++        defer { WindowsSecureFile.close(handle) }
++        guard !info.isReparsePoint, info.identity.device == root.identity.device else {
++          throw PathSecurityError.pathEscapeBlocked
++        }
++        return drive + name
++      }
++    #endif
++    return project
++  }
++
+   func authorizeProject(_ path: String, client: DeepSeekHarnessDesktopClient) async throws {
+     let projects = try await configuration.registeredProjectPaths()
+     guard
+@@ -60,10 +84,15 @@ public actor DeepSeekHarnessDesktopController: DeepSeekHarnessDesktopControlling
+         AgentPathSemantics.isContained(path, in: $0) && AgentPathSemantics.isContained($0, in: path)
+       })
+     else { throw AgentRuntimeError.invalidRequest("dsh.desktop.project") }
++    let target = try Self.sessionPath(path)
++    let directories = projects.compactMap { try? Self.sessionPath($0) }
++    guard directories.filter({
++      AgentPathSemantics.isContained(target, in: $0) && AgentPathSemantics.isContained($0, in: target)
++    }).count == 1 else { throw AgentRuntimeError.invalidRequest("dsh.desktop.sessionPath") }
+     _ = try await client.call(
+       "project/sync",
+       params: [
+-        "projectPaths": .array(projects.map(ACPJSONValue.string))
++        "projectPaths": .array(directories.map(ACPJSONValue.string))
+       ])
+   }
+ 
+@@ -135,7 +164,7 @@ public actor DeepSeekHarnessDesktopController: DeepSeekHarnessDesktopControlling
+     _ = try await client.call(
+       "session/open",
+       params: [
+-        "sessionID": .string(sessionID), "projectPath": .string(projectRoot),
++        "sessionID": .string(sessionID), "projectPath": .string(try Self.sessionPath(projectRoot)),
+       ])
+   }
+ 
+diff --git a/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/DeepSeekHarnessDesktopExecution.swift b/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/DeepSeekHarnessDesktopExecution.swift
+index 8924ce1..39f86be 100644
+--- a/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/DeepSeekHarnessDesktopExecution.swift
++++ b/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/DeepSeekHarnessDesktopExecution.swift
+@@ -30,9 +30,15 @@ actor DeepSeekHarnessDesktopExecution {
+     guard let runtime = request.runtimeBinding else {
+       throw AgentRuntimeError.invalidRequest("dsh.desktop.runtimeBinding")
+     }
++    let directory = try DeepSeekHarnessDesktopController.sessionPath(request.projectRoot)
++    var prompt = request.executionPrompt
++    if directory != request.projectRoot {
++      prompt = "Project root: \(request.projectRoot). Session cwd: \(directory). "
++        + "Resolve project-relative paths from the project root.\n" + prompt
++    }
+     var params: [String: ACPJSONValue] = [
+-      "requestID": .string(runtime.requestID), "projectPath": .string(request.projectRoot),
+-      "text": .string(request.executionPrompt), "accessMode": .string("full"),
++      "requestID": .string(runtime.requestID), "projectPath": .string(directory),
++      "text": .string(prompt), "accessMode": .string("full"),
+     ]
+     if let sessionID = request.requestedSessionID { params["sessionID"] = .string(sessionID) }
+     if let model = request.model { params["modelID"] = .string(model) }
+diff --git a/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/DeepSeekHarnessDesktopSessionDirectory.swift b/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/DeepSeekHarnessDesktopSessionDirectory.swift
+index c9ee759..2776729 100644
+--- a/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/DeepSeekHarnessDesktopSessionDirectory.swift
++++ b/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/DeepSeekHarnessDesktopSessionDirectory.swift
+@@ -27,7 +27,7 @@ public struct DeepSeekHarnessDesktopSessionDirectory: AgentNativeSessionDirector
+   {
+     let client = try await checkedClient(scope: scope, installation: installation)
+     let result = try await client.call(
+-      "session/list", params: ["projectPath": .string(scope.projectRoot)])
++      "session/list", params: ["projectPath": .string(try DeepSeekHarnessDesktopController.sessionPath(scope.projectRoot))])
+     guard let sessions = result["sessions"]?.arrayValue else {
+       throw AgentNativeSessionDirectoryError.runtimeFailure
+     }
+@@ -55,7 +55,7 @@ public struct DeepSeekHarnessDesktopSessionDirectory: AgentNativeSessionDirector
+     let value = try await client.call(
+       "session/read",
+       params: [
+-        "projectPath": .string(scope.projectRoot), "sessionID": .string(sessionID),
++        "projectPath": .string(try DeepSeekHarnessDesktopController.sessionPath(scope.projectRoot)), "sessionID": .string(sessionID),
+         "offset": .integer(Int64(page.offset)), "limit": .integer(Int64(page.limit)),
+       ])
+     try verify(value, scope: scope)
+@@ -86,11 +86,11 @@ public struct DeepSeekHarnessDesktopSessionDirectory: AgentNativeSessionDirector
+     _ = try await client.call(
+       "session/rename",
+       params: [
+-        "projectPath": .string(scope.projectRoot), "sessionID": .string(sessionID),
++        "projectPath": .string(try DeepSeekHarnessDesktopController.sessionPath(scope.projectRoot)), "sessionID": .string(sessionID),
+         "title": .string(title),
+       ])
+     let value = try await client.call(
+-      "session/list", params: ["projectPath": .string(scope.projectRoot)])
++      "session/list", params: ["projectPath": .string(try DeepSeekHarnessDesktopController.sessionPath(scope.projectRoot))])
+     guard
+       let item = value["sessions"]?.arrayValue?.first(where: {
+         $0["sessionID"]?.stringValue == sessionID
+@@ -146,9 +146,10 @@ public struct DeepSeekHarnessDesktopSessionDirectory: AgentNativeSessionDirector
+   }
+ 
+   private func verify(_ value: ACPJSONValue, scope: AgentNativeSessionDirectoryScope) throws {
++    let directory = try DeepSeekHarnessDesktopController.sessionPath(scope.projectRoot)
+     guard let cwd = value["cwd"]?.stringValue,
+-      AgentPathSemantics.isContained(cwd, in: scope.projectRoot),
+-      AgentPathSemantics.isContained(scope.projectRoot, in: cwd)
++      AgentPathSemantics.isContained(cwd, in: directory),
++      AgentPathSemantics.isContained(directory, in: cwd)
+     else { throw AgentNativeSessionDirectoryError.scopeMismatch }
+   }
+ 
+diff --git a/Packages/BridgeCore/Sources/BridgeDesktopShell/WindowsManagementModel+AgentSetup.swift b/Packages/BridgeCore/Sources/BridgeDesktopShell/WindowsManagementModel+AgentSetup.swift
+index 86cef56..8515ef7 100644
+--- a/Packages/BridgeCore/Sources/BridgeDesktopShell/WindowsManagementModel+AgentSetup.swift
++++ b/Packages/BridgeCore/Sources/BridgeDesktopShell/WindowsManagementModel+AgentSetup.swift
+@@ -92,6 +92,9 @@
+         guard !completed.isEmpty else { return false }
+         await refreshAgents()
+         return true
++      } catch BridgeServiceIPCCodecError.remoteError(let failure)
++        where failure.code == "busy" && failure.message == "The service is busy." {
++        setAgentStatus("后台繁忙，Agent 安装状态尚未更新。")
+       } catch { reportAgentFailure(BridgeServiceErrorMessage.message(error)) }
+       return false
+     }
+diff --git a/Packages/BridgeCore/Tests/BridgeVolumeRootRegressionTests/BridgeVolumeRootRegressionTests.swift b/Packages/BridgeCore/Tests/BridgeVolumeRootRegressionTests/BridgeVolumeRootRegressionTests.swift
+index 1463e3d..c1be251 100644
+--- a/Packages/BridgeCore/Tests/BridgeVolumeRootRegressionTests/BridgeVolumeRootRegressionTests.swift
++++ b/Packages/BridgeCore/Tests/BridgeVolumeRootRegressionTests/BridgeVolumeRootRegressionTests.swift
+@@ -1,4 +1,5 @@
+ import BridgeAgentCore
++import BridgeDeepSeekHarnessDesktop
+ import BridgeDomain
+ import BridgeSecurity
+ import BridgeServiceCore
+@@ -57,6 +58,24 @@ final class BridgeVolumeRootRegressionTests: XCTestCase, @unchecked Sendable {
+         inode: backslash.inode, volumeUUID: nil)
+       XCTAssertFalse(changedDevice.matches(backslash))
+     }
++    func testDisposableVolumeDesktopSessionPath() throws {
++      let env = ProcessInfo.processInfo.environment
++      guard env["BRIDGE_TEST_DISPOSABLE_VM"] == "1",
++        let path = env["BRIDGE_TEST_DISPOSABLE_VOLUME"],
++        let drive = RegisteredRoot.canonicalWindowsDriveRoot(path)
++      else { throw XCTSkip("Requires a disposable volume") }
++      let root = URL(fileURLWithPath: drive, isDirectory: true)
++      let marker = root.appendingPathComponent(".bridge-disposable-test-volume")
++      guard try String(contentsOf: marker, encoding: .utf8) == "DISPOSABLE BRIDGE TEST VOLUME\n"
++      else { throw XCTSkip("Disposable marker missing") }
++      let child = drive + "BridgeWorkspace-DSH"
++      XCTAssertThrowsError(try DeepSeekHarnessDesktopController.sessionPath(drive))
++      try FileManager.default.createDirectory(atPath: child, withIntermediateDirectories: false)
++      XCTAssertEqual(try DeepSeekHarnessDesktopController.sessionPath(drive), child)
++      XCTAssertEqual(try DeepSeekHarnessDesktopController.sessionPath(drive.lowercased()), child)
++      XCTAssertEqual(try DeepSeekHarnessDesktopController.sessionPath(child), child)
++    }
++
+     func testDisposableVolumeRegistrationAndDuplicate() async throws {
+       let environment = ProcessInfo.processInfo.environment
+       guard environment["BRIDGE_TEST_DISPOSABLE_VM"] == "1",

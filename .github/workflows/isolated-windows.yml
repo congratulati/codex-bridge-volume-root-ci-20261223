@@ -9,7 +9,7 @@ name: Bridge 3.5.0 isolated Windows candidate validation
   push:
     branches:
     - main
-    - fix/volume-root-build
+    - fix/dsh-drive-session
     paths:
     - .github/workflows/isolated-windows.yml
 permissions:
@@ -42,6 +42,12 @@ jobs:
         git -C $src apply --check $patch
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         git -C $src apply $patch
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $desktopPatch=Join-Path $env:GITHUB_WORKSPACE 'ci-input\03-dsh-drive.patch'
+        if ((Get-FileHash -LiteralPath $desktopPatch).Hash -ne 'F3E3DCB487D03558E12764E4AE43DBED51DC064DD86330950C969CD21A5F218B') { throw 'Desktop patch mismatch' }
+        git -C $src apply --check $desktopPatch
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        git -C $src apply $desktopPatch
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         git -C $src diff --check
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
