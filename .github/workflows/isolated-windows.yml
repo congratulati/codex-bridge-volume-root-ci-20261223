@@ -9,6 +9,7 @@ name: Bridge 3.5.0 isolated Windows candidate validation
   push:
     branches:
     - main
+    - fix/volume-root-build
     paths:
     - .github/workflows/isolated-windows.yml
 permissions:
@@ -150,6 +151,28 @@ jobs:
         swift test @swiftArguments --filter BridgeVolumeRootRegressionTests 2>&1 | Tee-Object -FilePath (Join-Path $logs 'swift-volume-tests.txt')
         $rc=$LASTEXITCODE;Add-Content -LiteralPath (Join-Path $logs 'swift-volume-tests.txt') "exit=$rc";if($rc -ne 0){exit $rc}
         if (Select-String -LiteralPath (Join-Path $logs 'swift-volume-tests.txt') -Pattern 'testDisposableVolume.*skipped') {throw 'Required disposable volume test was skipped'}
+    - name: Collect tested Windows candidates
+      if: github.event_name == 'push' || inputs.disposable_volume
+      working-directory: upstream/Packages/BridgeCore
+      shell: pwsh
+      run: |
+        . "$env:GITHUB_WORKSPACE\upstream\Scripts\windows-swift-arguments.ps1"
+        $swiftArguments = @(Get-WindowsSwiftArguments -VcpkgInstalledRoot "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows" -TargetTriple $env:TARGET_TRIPLE -LibraryPaths ($env:TARGET_LIBRARY_PATHS -split ';'))
+        $bin = swift build @swiftArguments -c release --show-bin-path
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $dest = New-Item -ItemType Directory "$env:GITHUB_WORKSPACE\candidate"
+        foreach ($exe in 'codex-bridge-service.exe','codex-bridge-windows-app.exe') {
+          Copy-Item -LiteralPath (Join-Path $bin $exe) -Destination $dest.FullName -ErrorAction Stop
+          $hash = (Get-FileHash (Join-Path $dest.FullName $exe) -Algorithm SHA256).Hash
+          "$hash  $exe" | Tee-Object -FilePath (Join-Path $dest.FullName 'SHA256.txt') -Append
+        }
+    - uses: actions/upload-artifact@v4
+      if: github.event_name == 'push' || inputs.disposable_volume
+      with:
+        name: volume-root-test-binaries
+        path: candidate
+        retention-days: 7
+        if-no-files-found: error
     - uses: actions/upload-artifact@v4
       if: ${{ always() }}
       with:
