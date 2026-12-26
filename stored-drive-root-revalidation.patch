@@ -1,0 +1,169 @@
+diff --git a/Packages/BridgeCore/Sources/BridgeSecurity/RegisteredRoot.swift b/Packages/BridgeCore/Sources/BridgeSecurity/RegisteredRoot.swift
+--- a/Packages/BridgeCore/Sources/BridgeSecurity/RegisteredRoot.swift
++++ b/Packages/BridgeCore/Sources/BridgeSecurity/RegisteredRoot.swift
+@@ -20,6 +20,19 @@
+   public let canonicalPath: String
+   public let identity: FileSystemIdentity
+ 
++  /// Exact, absolute drive roots only. A bare drive letter is drive-relative on Windows.
++  public static func canonicalWindowsDriveRoot(_ path: String) -> String? {
++    let bytes = Array(path.utf8)
++    guard bytes.count == 3, bytes[1] == 58, bytes[2] == 47 || bytes[2] == 92 else {
++      return nil
++    }
++    let letter = bytes[0]
++    guard (65...90).contains(letter) || (97...122).contains(letter) else { return nil }
++    let upper = (97...122).contains(letter) ? letter - 32 : letter
++    return String(decoding: [upper, 58, 47], as: UTF8.self)
++  }
++
++
+   public init(capturing url: URL) throws {
+     let canonical = url.standardizedFileURL.resolvingSymlinksInPath()
+     var isDirectory: ObjCBool = false
+@@ -41,6 +54,57 @@
+       throw PathSecurityError.rootIdentityChanged
+     }
+   }
++
++  #if os(Windows)
++    /// Fail closed on aliases, SUBST paths targeting a subdirectory, reparse points,
++    /// wrong drives, or an unavailable final path. No on-disk state is modified.
++    public static func readWindowsDriveRootIdentity(_ root: String) throws -> FileSystemIdentity {
++      guard let root = canonicalWindowsDriveRoot(root) else {
++        throw PathSecurityError.rootUnavailable
++      }
++      let native = root.replacingOccurrences(of: "/", with: "\\")
++      let handle = native.withCString(encodedAs: UTF16.self) { wide in
++        CreateFileW(
++          wide, DWORD(GENERIC_READ),
++          DWORD(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE),
++          nil, DWORD(OPEN_EXISTING), DWORD(FILE_FLAG_BACKUP_SEMANTICS), nil
++        )
++      }
++      guard let handle, handle != INVALID_HANDLE_VALUE else {
++        throw PathSecurityError.readFailed(Int32(GetLastError()))
++      }
++      defer { _ = CloseHandle(handle) }
++
++      var info = BY_HANDLE_FILE_INFORMATION()
++      guard GetFileInformationByHandle(handle, &info) else {
++        throw PathSecurityError.readFailed(Int32(GetLastError()))
++      }
++      guard info.dwFileAttributes & DWORD(FILE_ATTRIBUTE_DIRECTORY) != 0,
++        info.dwFileAttributes & DWORD(FILE_ATTRIBUTE_REPARSE_POINT) == 0
++      else { throw PathSecurityError.pathEscapeBlocked }
++
++      // Zero flags request normalized DOS path. Limit to the maximum Windows path;
++      // a larger or unavailable result cannot establish the requested root.
++      let capacity = 32_768
++      var buffer = [WCHAR](repeating: 0, count: capacity)
++      let length = buffer.withUnsafeMutableBufferPointer { pointer in
++        GetFinalPathNameByHandleW(handle, pointer.baseAddress, DWORD(capacity), DWORD(0))
++      }
++      guard length > 0 else { throw PathSecurityError.readFailed(Int32(GetLastError())) }
++      guard Int(length) < capacity else { throw PathSecurityError.pathEscapeBlocked }
++      let finalPath = String(decoding: buffer.prefix(Int(length)), as: UTF16.self)
++      let dosPrefix = "\\\\?\\"
++      let dosPath = finalPath.hasPrefix(dosPrefix) ? String(finalPath.dropFirst(dosPrefix.count)) : finalPath
++      guard canonicalWindowsDriveRoot(dosPath) == root else {
++        throw PathSecurityError.pathEscapeBlocked
++      }
++      return FileSystemIdentity(
++        device: UInt64(info.dwVolumeSerialNumber),
++        inode: (UInt64(info.nFileIndexHigh) << 32) | UInt64(info.nFileIndexLow)
++      )
++    }
++  #endif
++
+ 
+   static func readIdentity(atPath path: String) throws -> FileSystemIdentity {
+     #if os(Windows)
+diff --git a/Packages/BridgeCore/Sources/BridgeServiceCore/ServiceModels.swift b/Packages/BridgeCore/Sources/BridgeServiceCore/ServiceModels.swift
+--- a/Packages/BridgeCore/Sources/BridgeServiceCore/ServiceModels.swift
++++ b/Packages/BridgeCore/Sources/BridgeServiceCore/ServiceModels.swift
+@@ -123,6 +123,21 @@
+   }
+ 
+   public func validateCurrentIdentity() throws {
++    #if os(Windows)
++      // A stored exact drive root is already absolute; Foundation standardization
++      // can turn D:/ into drive-relative D:. Verify the raw root on one Win32 handle.
++      if let driveRoot = RegisteredRoot.canonicalWindowsDriveRoot(canonicalPath) {
++        let current = try RegisteredRoot.readWindowsDriveRootIdentity(driveRoot)
++        guard current.device == device, current.inode == inode else {
++          throw ServiceStoreError.invalidArgument("project.rootIdentity")
++        }
++        // Do not relax a recorded volume UUID requirement.
++        if let volumeUUID, (try? Self.volumeUUID(atPath: driveRoot)) != volumeUUID {
++          throw ServiceStoreError.invalidArgument("project.rootIdentity")
++        }
++        return
++      }
++    #endif
+     let current = try RegisteredRoot(
+       capturing: URL(fileURLWithPath: canonicalPath, isDirectory: true)
+     )
+diff --git a/Packages/BridgeCore/Package.swift b/Packages/BridgeCore/Package.swift
+--- a/Packages/BridgeCore/Package.swift
++++ b/Packages/BridgeCore/Package.swift
+@@ -203,6 +203,7 @@
+       ],
+       resources: [.copy("Resources/FileTransfer")]
+     ),
++    .testTarget(name: "BridgeStoredDriveRootTests", dependencies: ["BridgeServiceCore", "BridgeSecurity", "BridgeDomain"]),
+     .testTarget(name: "BridgeGeminiConsultTests", dependencies: ["BridgeMCP", .product(name: "MCP", package: "swift-sdk")]),
+     .target(
+       name: "BridgeTunnel",
+diff --git a/Packages/BridgeCore/Tests/BridgeStoredDriveRootTests/BridgeStoredDriveRootTests.swift b/Packages/BridgeCore/Tests/BridgeStoredDriveRootTests/BridgeStoredDriveRootTests.swift
+new file mode 100644
+--- /dev/null
++++ b/Packages/BridgeCore/Tests/BridgeStoredDriveRootTests/BridgeStoredDriveRootTests.swift
+@@ -0,0 +1,47 @@
++import BridgeDomain
++import BridgeSecurity
++import BridgeServiceCore
++import Foundation
++import XCTest
++#if os(Windows)
++import WinSDK
++#endif
++
++final class BridgeStoredDriveRootTests: XCTestCase, @unchecked Sendable {
++  func testExactDriveLexicalFormsOnly() {
++    XCTAssertEqual(RegisteredRoot.canonicalWindowsDriveRoot("D:/"), "D:/")
++    XCTAssertEqual(RegisteredRoot.canonicalWindowsDriveRoot("d:\\"), "D:/")
++    for invalid in ["D:", "D:relative", "D:/child", "D:/.", "D://", "\\\\?\\D:\\"] {
++      XCTAssertNil(RegisteredRoot.canonicalWindowsDriveRoot(invalid))
++    }
++  }
++#if os(Windows)
++  func testStoredDriveRootIdentityDatabaseRoundTrip() async throws {
++    // Read-only native identity of runner D:\\ and independent temporary DB only.
++    // No production project registration or file operation on the queried root.
++    let raw = "D:\\"
++    let attributes = raw.withCString(encodedAs: UTF16.self) { GetFileAttributesW($0) }
++    guard attributes != INVALID_FILE_ATTRIBUTES else { throw XCTSkip("D: is absent on test runner") }
++    let identity = try RegisteredRoot.readWindowsDriveRootIdentity("D:/")
++    let root = try ServiceRootIdentity(canonicalPath: "D:/", device: identity.device, inode: identity.inode)
++    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("BridgeStoredRoot-" + UUID().uuidString, isDirectory: true)
++    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
++    defer { try? FileManager.default.removeItem(at: folder) }
++    let db = folder.appendingPathComponent("isolated.sqlite")
++    let projectID = ProjectID(rawValue: "prj-synthetic-drive-root")
++    let now = Date()
++    let record = try ServiceProjectRecord(id: projectID, name: "synthetic-root", root: root, createdAt: now, updatedAt: now)
++    let store = try SimpleServiceStore(path: db.path)
++    try await store.insertProject(record)
++    let reopened = try SimpleServiceStore(path: db.path)
++    let persisted = try await reopened.project(id: projectID)
++    XCTAssertEqual(persisted?.root.canonicalPath, "D:/")
++    let restored = try XCTUnwrap(persisted?.root)
++    try restored.validateCurrentIdentity()
++    let wrongDevice = try ServiceRootIdentity(canonicalPath: "D:/", device: identity.device ^ 1, inode: identity.inode)
++    XCTAssertThrowsError(try wrongDevice.validateCurrentIdentity())
++    let wrongInode = try ServiceRootIdentity(canonicalPath: "D:/", device: identity.device, inode: identity.inode ^ 1)
++    XCTAssertThrowsError(try wrongInode.validateCurrentIdentity())
++  }
++#endif
++}

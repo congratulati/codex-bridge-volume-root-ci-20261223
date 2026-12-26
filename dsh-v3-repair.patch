@@ -1,0 +1,141 @@
+diff --git a/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication+TaskSubmission.swift b/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication+TaskSubmission.swift
+--- a/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication+TaskSubmission.swift
++++ b/Packages/BridgeCore/Sources/BridgeServiceApplication/BridgeServiceApplication+TaskSubmission.swift
+@@ -56,6 +56,18 @@
+       allowDuringModeTransition: embeddedDSHSubagent != nil)
+     do {
+       try Self.checkDeadline(deadline)
++      // Remote approval settings must be valid before any task can be committed.
++      // Local App and embedded subagent paths retain their existing policy.
++      let initialStartApproval: ServiceTaskStartApprovalMode?
++      if source.isRemoteMCPOrigin && embeddedDSHSubagent == nil {
++        do {
++          initialStartApproval = try await settings.taskStartApprovalMode()
++        } catch let error as ServiceStoreError {
++          throw Self.publicStoreError(error)
++        }
++      } else {
++        initialStartApproval = nil
++      }
+       let prepared = try await prepareTaskSubmission(
+         submission,
+         sourceClientID: sourceClientID,
+@@ -75,6 +87,17 @@
+       }
+       try Task.checkCancellation()
+       try Self.checkDeadline(deadline)
++      // Revalidate immediately before persistence, after potentially slow native model lookup.
++      let commitStartApproval: ServiceTaskStartApprovalMode?
++      if initialStartApproval != nil {
++        do {
++          commitStartApproval = try await settings.taskStartApprovalMode()
++        } catch let error as ServiceStoreError {
++          throw Self.publicStoreError(error)
++        }
++      } else {
++        commitStartApproval = nil
++      }
+       let result = try await submitTaskWithAdmission(
+         request,
+         projectID: prepared.projectID,
+@@ -101,7 +124,11 @@
+           startInBackground: true
+         )
+       } else if embeddedDSHSubagent == nil,
+-        try await settings.taskStartApprovalMode() == .auto,
++        !result.reusedExistingTask,
++        initialStartApproval == .auto, commitStartApproval == .auto,
++        // A concurrent settings change or read error after commit cannot deny the receipt
++        // or grant execution. Keep the committed task pending for normal local approval.
++        (try? await settings.taskStartApprovalMode()) == .auto,
+         let submitted = try await tasks.task(id: result.task.id),
+         submitted.state.status == .awaitingLocalApproval,
+         !submitted.isQueued,
+diff --git a/Packages/BridgeCore/Sources/BridgeMCP/MCPServiceToolDispatcher.swift b/Packages/BridgeCore/Sources/BridgeMCP/MCPServiceToolDispatcher.swift
+--- a/Packages/BridgeCore/Sources/BridgeMCP/MCPServiceToolDispatcher.swift
++++ b/Packages/BridgeCore/Sources/BridgeMCP/MCPServiceToolDispatcher.swift
+@@ -8,6 +8,7 @@
+ public struct MCPServiceToolDeadlines: Sendable {
+   public static let production = MCPServiceToolDeadlines(
+     read: .seconds(15),
++    agentModels: .seconds(45),
+     // Submission resolves the model catalog before persisting the task; a cold
+     // catalog fetch spawns codex app-server, so this needs read-level headroom.
+     submit: .seconds(15),
+@@ -17,6 +18,7 @@
+   )
+ 
+   public let read: ContinuousClock.Duration
++  public let agentModels: ContinuousClock.Duration
+   public let submit: ContinuousClock.Duration
+   public let desktopSubmit: ContinuousClock.Duration
+   public let mutation: ContinuousClock.Duration
+@@ -24,16 +26,18 @@
+ 
+   public init(
+     read: ContinuousClock.Duration,
++    agentModels: ContinuousClock.Duration? = nil,
+     submit: ContinuousClock.Duration,
+     desktopSubmit: ContinuousClock.Duration? = nil,
+     mutation: ContinuousClock.Duration,
+     projectChanges: ContinuousClock.Duration = .seconds(20)
+   ) {
+     precondition(
+-      read > .zero && submit > .zero && (desktopSubmit ?? submit) > .zero && mutation > .zero
++      read > .zero && (agentModels ?? read) > .zero && submit > .zero && (desktopSubmit ?? submit) > .zero && mutation > .zero
+         && projectChanges > .zero
+     )
+     self.read = read
++    self.agentModels = agentModels ?? read
+     self.submit = submit
+     self.desktopSubmit = desktopSubmit ?? submit
+     self.mutation = mutation
+diff --git a/Packages/BridgeCore/Sources/BridgeMCP/MCPServiceToolDispatcher+AgentModels.swift b/Packages/BridgeCore/Sources/BridgeMCP/MCPServiceToolDispatcher+AgentModels.swift
+--- a/Packages/BridgeCore/Sources/BridgeMCP/MCPServiceToolDispatcher+AgentModels.swift
++++ b/Packages/BridgeCore/Sources/BridgeMCP/MCPServiceToolDispatcher+AgentModels.swift
+@@ -11,7 +11,7 @@
+     let projectID = try values.optionalIdentifier("project_id", maximumUTF8Bytes: 128)
+     let modelID = try values.optionalIdentifier("model_id", maximumUTF8Bytes: 256)
+     let forceRefresh = try values.optionalBoolean("force_refresh") ?? false
+-    let deadline = clock.now.advanced(by: deadlines.read)
++    let deadline = clock.now.advanced(by: deadlines.agentModels)
+     let list = try await withToolDeadline(until: deadline) {
+       try await service.serviceAgentModels(
+         installationID: installationID,
+diff --git a/Packages/BridgeCore/Sources/BridgeMCP/HTTP/MCPHTTPResponseDeadline.swift b/Packages/BridgeCore/Sources/BridgeMCP/HTTP/MCPHTTPResponseDeadline.swift
+--- a/Packages/BridgeCore/Sources/BridgeMCP/HTTP/MCPHTTPResponseDeadline.swift
++++ b/Packages/BridgeCore/Sources/BridgeMCP/HTTP/MCPHTTPResponseDeadline.swift
+@@ -5,6 +5,9 @@
+     guard let call = try? JSONDecoder().decode(ToolCall.self, from: body),
+       call.method == "tools/call"
+     else { return defaultDuration }
++    if call.params?.name == MCPServiceToolName.listAgentModels.rawValue {
++      return max(defaultDuration, MCPServiceToolDeadlines.production.agentModels + .seconds(10))
++    }
+     if call.params?.name == MCPServiceToolName.geminiConsult.rawValue {
+       return max(defaultDuration, .seconds(50))
+     }
+diff --git a/Packages/BridgeCore/Tests/BridgeGeminiConsultTests/BridgeGeminiConsultTests.swift b/Packages/BridgeCore/Tests/BridgeGeminiConsultTests/BridgeGeminiConsultTests.swift
+--- a/Packages/BridgeCore/Tests/BridgeGeminiConsultTests/BridgeGeminiConsultTests.swift
++++ b/Packages/BridgeCore/Tests/BridgeGeminiConsultTests/BridgeGeminiConsultTests.swift
+@@ -4,6 +4,20 @@
+ import XCTest
+ 
+ final class BridgeGeminiConsultTests: XCTestCase {
++  func testBoundedAgentCatalogDeadlineIsIndependentOfOtherReads() {
++    let production = MCPServiceToolDeadlines.production
++    XCTAssertEqual(production.read, .seconds(15))
++    XCTAssertEqual(production.agentModels, .seconds(45))
++    let custom = MCPServiceToolDeadlines(read: .seconds(2), submit: .seconds(3), mutation: .seconds(1))
++    XCTAssertEqual(custom.agentModels, .seconds(2))
++    let catalog = Data(#"{"method":"tools/call","params":{"name":"list_agent_models","arguments":{"installation_id":"synthetic"}}}"#.utf8)
++    XCTAssertEqual(MCPHTTPResponseDeadline.duration(body: catalog, defaultDuration: .seconds(25)), .seconds(55))
++    let normal = Data(#"{"method":"tools/call","params":{"name":"list_projects"}}"#.utf8)
++    XCTAssertEqual(MCPHTTPResponseDeadline.duration(body: normal, defaultDuration: .seconds(25)), .seconds(25))
++    let gemini = Data(#"{"method":"tools/call","params":{"name":"gemini_consult"}}"#.utf8)
++    XCTAssertEqual(MCPHTTPResponseDeadline.duration(body: gemini, defaultDuration: .seconds(25)), .seconds(50))
++  }
++
+   func testCatalogOnlyFullChatGPT() {
+     let name = MCPServiceToolName.geminiConsult.rawValue
+     func names(_ mode: MCPServiceExposureMode, _ client: MCPClientID) -> [String] {
