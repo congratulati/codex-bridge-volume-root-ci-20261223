@@ -1,0 +1,108 @@
+diff --git a/Packages/BridgeCore/Sources/BridgeAgentSetup/ServiceDeepSeekDesktopAssembly.swift b/Packages/BridgeCore/Sources/BridgeAgentSetup/ServiceDeepSeekDesktopAssembly.swift
+--- a/Packages/BridgeCore/Sources/BridgeAgentSetup/ServiceDeepSeekDesktopAssembly.swift
++++ b/Packages/BridgeCore/Sources/BridgeAgentSetup/ServiceDeepSeekDesktopAssembly.swift
+@@ -50,9 +50,24 @@
+             sessionID: sessionID, profileID: profileID)
+         },
+         registeredProjectPaths: {
+-          try await projects.projects().map { project in
+-            try project.root.validateCurrentIdentity()
+-            return project.root.canonicalPath
++          // Read the complete registry once. A bad root is not a grant and must not
++          // prevent other independently validated registered roots from synchronizing.
++          let registered = try await projects.projects()
++          return try registered.compactMap { project in
++            do {
++              try project.root.validateCurrentIdentity()
++              return project.root.canonicalPath
++            } catch PathSecurityError.rootUnavailable {
++              return nil
++            } catch PathSecurityError.rootIdentityChanged {
++              return nil
++            } catch PathSecurityError.readFailed(_) {
++              return nil
++            } catch PathSecurityError.pathEscapeBlocked {
++              return nil
++            } catch ServiceStoreError.invalidArgument("project.rootIdentity") {
++              return nil
++            }
+           }
+         },
+         desktopRunning: { try await installer.desktopRunning($0) },
+diff --git a/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/DeepSeekHarnessDesktopController.swift b/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/DeepSeekHarnessDesktopController.swift
+--- a/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/DeepSeekHarnessDesktopController.swift
++++ b/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/DeepSeekHarnessDesktopController.swift
+@@ -54,17 +54,28 @@
+   }
+ 
+   func authorizeProject(_ path: String, client: DeepSeekHarnessDesktopClient) async throws {
+-    let projects = try await configuration.registeredProjectPaths()
++    let projects: [String]
++    do {
++      projects = try await configuration.registeredProjectPaths()
++    } catch {
++      // A registry failure cannot justify retaining an old grant list. Revocation
++      // is best-effort if the connector is unreachable; never start the task.
++      _ = try? await client.call("project/sync", params: ["projectPaths": .array([])])
++      throw error
++    }
++    try Task.checkCancellation()
++    // Replace the entire grant set, including removal of invalid/stale roots,
++    // even when the requested target itself is no longer authorized.
++    _ = try await client.call(
++      "project/sync",
++      params: [
++        "projectPaths": .array(projects.map(ACPJSONValue.string))
++      ])
+     guard
+       projects.contains(where: {
+         AgentPathSemantics.isContained(path, in: $0) && AgentPathSemantics.isContained($0, in: path)
+       })
+     else { throw AgentRuntimeError.invalidRequest("dsh.desktop.project") }
+-    _ = try await client.call(
+-      "project/sync",
+-      params: [
+-        "projectPaths": .array(projects.map(ACPJSONValue.string))
+-      ])
+   }
+ 
+   public func status(installation: AgentInstallation) async throws -> DeepSeekHarnessDesktopStatus {
+diff --git a/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/Resources/DSHDesktopConnector/project-grants.mjs b/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/Resources/DSHDesktopConnector/project-grants.mjs
+--- a/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/Resources/DSHDesktopConnector/project-grants.mjs
++++ b/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/Resources/DSHDesktopConnector/project-grants.mjs
+@@ -3,12 +3,23 @@
+ import { fault, text } from './errors.mjs';
+ 
+ export class ProjectGrants {
+-  constructor() { this.roots = new Map(); }
++  constructor() { this.roots = new Map(); this.pendingSync = new Map(); }
+   async sync(key, projectPaths) {
+-    if (!Array.isArray(projectPaths)) throw fault('invalid_request', 'Expected projectPaths');
+-    const roots = await Promise.all(projectPaths.map(value => realpath(text(value, 'project path'))));
+-    this.roots.set(key, new Set(roots.map(value => this.canonical(value))));
+-    return { projectPaths: roots };
++    // Clear the old grants before validating the new complete snapshot. A failed
++    // sync must not retain stale authorization; a superseded/revoked sync must
++    // never restore it when asynchronous path resolution finishes.
++    const token = {};
++    this.pendingSync.set(key, token);
++    this.roots.delete(key);
++    try {
++      if (!Array.isArray(projectPaths)) throw fault('invalid_request', 'Expected projectPaths');
++      const roots = await Promise.all(projectPaths.map(value => realpath(text(value, 'project path'))));
++      if (this.pendingSync.get(key) !== token) throw fault('project_sync_superseded', 'Project grants changed during synchronization');
++      this.roots.set(key, new Set(roots.map(value => this.canonical(value))));
++      return { projectPaths: roots };
++    } finally {
++      if (this.pendingSync.get(key) === token) this.pendingSync.delete(key);
++    }
+   }
+   canonical(value) { return process.platform === 'win32' ? path.normalize(value).toLowerCase() : path.normalize(value); }
+   async require(key, value) {
+@@ -22,5 +33,5 @@
+     if (!summary?.cwd || this.canonical(await realpath(summary.cwd)) !== this.canonical(root)) throw fault('session_project_mismatch', 'Native session belongs to another project');
+     return { root, summary };
+   }
+-  revoke(key) { this.roots.delete(key); }
++  revoke(key) { this.pendingSync.delete(key); this.roots.delete(key); }
+ }
