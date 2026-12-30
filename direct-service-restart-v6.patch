@@ -1,0 +1,39 @@
+diff --git a/Packages/BridgeCore/Tests/BridgeWindowsDirectRuntimeTests/BridgeDirectServiceAcceptanceTests.swift b/Packages/BridgeCore/Tests/BridgeWindowsDirectRuntimeTests/BridgeDirectServiceAcceptanceTests.swift
+--- a/Packages/BridgeCore/Tests/BridgeWindowsDirectRuntimeTests/BridgeDirectServiceAcceptanceTests.swift
++++ b/Packages/BridgeCore/Tests/BridgeWindowsDirectRuntimeTests/BridgeDirectServiceAcceptanceTests.swift
+@@ -123,6 +123,35 @@
+       throw error
+     }
+     await composition.shutdown()
++    // A fresh composition over the same isolated DB must retain the operator manifest,
++    // Direct approval policy, project registration and SQLite results.
++    let reopened = try await ServiceComposition.make(configuration: config, secretStore: secret)
++    do {
++      let app = await reopened.application
++      let settings = await reopened.settings
++      let id = try await settings.string(for: .defaultWorkspaceProjectID)
++      XCTAssertNotNil(id)
++      let mode = try await settings.directApprovalMode()
++      XCTAssertEqual(mode, .auto)
++      let projects = await reopened.projects
++      let records = try await projects.projects()
++      let registered = try XCTUnwrap(records.first { $0.name == "Synthetic Direct fixture" })
++      let request = MCPDirectExecRequest(projectID: registered.id.rawValue, argv: ["python","-m","arw","list"], yieldTimeMS: 60_000, timeoutMS: 90_000)
++      let deadline = ContinuousClock.now.advanced(by: .seconds(120))
++      let receipt = try await app.serviceDirectExecCommand(request, deadline: deadline)
++      var result = try await app.serviceDirectReadCommand(sessionID: receipt.sessionID, deadline: deadline)
++      while result.status == "running" && ContinuousClock.now < deadline {
++        try await Task.sleep(for: .milliseconds(100))
++        result = try await app.serviceDirectReadCommand(sessionID: receipt.sessionID, deadline: deadline)
++      }
++      XCTAssertEqual(result.exitCode, 0, result.head + result.tail)
++      XCTAssertTrue((result.head + result.tail).contains("DIRECT_SYNTHETIC_FIXTURE_OK"))
++      print("Restart Direct receipt: \(receipt.sessionID), exit \(result.exitCode ?? -999)")
++    } catch {
++      await reopened.shutdown()
++      throw error
++    }
++    await reopened.shutdown()
+   }
+ }
+ #endif

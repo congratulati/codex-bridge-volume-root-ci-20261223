@@ -1,0 +1,23 @@
+diff --git a/Packages/BridgeCore/Sources/BridgeDirectCommand/WindowsDirectPythonRuntime.swift b/Packages/BridgeCore/Sources/BridgeDirectCommand/WindowsDirectPythonRuntime.swift
+--- a/Packages/BridgeCore/Sources/BridgeDirectCommand/WindowsDirectPythonRuntime.swift
++++ b/Packages/BridgeCore/Sources/BridgeDirectCommand/WindowsDirectPythonRuntime.swift
+@@ -213,7 +213,18 @@
+             else if type != .typeRegular { throw DirectProcessError.sandboxUnavailable }
+           }
+         }
+-        try inspect(stage)
++        // Keep the ownership marker until the runtime subtree is fully removed. A process
++        // crash or sharing violation during recursive removal must leave recovery possible.
++        let children = try fm.contentsOfDirectory(at: stage, includingPropertiesForKeys: nil)
++        guard children.allSatisfy({ $0.lastPathComponent == markerName || $0.lastPathComponent == "runtime" })
++        else { throw DirectProcessError.sandboxUnavailable }
++        let runtime = stage.appendingPathComponent("runtime", isDirectory: true)
++        if fm.fileExists(atPath: runtime.path) {
++          try inspect(runtime)
++          try fm.removeItem(at: runtime)
++        }
++        try fm.removeItem(at: ownership)
++        // The remaining directory is empty and private; no container ACE was ever placed on it.
+         try fm.removeItem(at: stage)
+       } catch {
+         // Locked images may survive briefly after a crash; retry on next Direct start.

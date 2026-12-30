@@ -1,0 +1,173 @@
+diff --git a/Packages/BridgeCore/Sources/BridgeDirectCommand/DirectCommandSessionManager.swift b/Packages/BridgeCore/Sources/BridgeDirectCommand/DirectCommandSessionManager.swift
+--- a/Packages/BridgeCore/Sources/BridgeDirectCommand/DirectCommandSessionManager.swift
++++ b/Packages/BridgeCore/Sources/BridgeDirectCommand/DirectCommandSessionManager.swift
+@@ -77,6 +77,7 @@
+   private let maximumCompletedSessions: Int
+   private let executionEnvironment: DirectExecutionEnvironmentCapabilities
+   private let historyFileURL: URL?
++  private let trustedPythonRoot: String?
+   private var sessions: [String: DirectCommandSession] = [:]
+   private var outputCollectors: [String: DirectCommandOutputCollector] = [:]
+   private var completedSessionAccess: [String: Date] = [:]
+@@ -93,7 +94,8 @@
+     completedSessionTTL: Duration = .seconds(600),
+     maximumCompletedSessions: Int = 128,
+     executionEnvironment: DirectExecutionEnvironmentCapabilities = .current(),
+-    historyFileURL: URL? = nil
++    historyFileURL: URL? = nil,
++    trustedPythonRoot: String? = nil
+   ) {
+     self.runner = runner
+     self.orphanPIDFileURL = orphanPIDFileURL
+@@ -102,6 +104,7 @@
+     self.maximumCompletedSessions = max(1, maximumCompletedSessions)
+     self.executionEnvironment = executionEnvironment
+     self.historyFileURL = historyFileURL
++    self.trustedPythonRoot = trustedPythonRoot
+     let restored = DirectCommandSessionHistory.load(
+       from: historyFileURL,
+       maximumCount: self.maximumCompletedSessions
+@@ -203,7 +206,8 @@
+       environment: nil,
+       usePTY: usePTY,
+       output: output,
+-      denyNetwork: denyNetwork
++      denyNetwork: denyNetwork,
++      trustedPythonRoot: trustedPythonRoot
+     )
+     let startedAt = Date()
+     activeProjectSession[projectID.rawValue] = sessionID
+diff --git a/Packages/BridgeCore/Sources/BridgeDirectCommand/DirectProcessLifetime.swift b/Packages/BridgeCore/Sources/BridgeDirectCommand/DirectProcessLifetime.swift
+--- a/Packages/BridgeCore/Sources/BridgeDirectCommand/DirectProcessLifetime.swift
++++ b/Packages/BridgeCore/Sources/BridgeDirectCommand/DirectProcessLifetime.swift
+@@ -63,7 +63,8 @@
+     usePTY: Bool,
+     output: DirectCommandOutputCollector,
+     standardError: DirectCommandOutputCollector? = nil,
+-    denyNetwork: Bool = false
++    denyNetwork: Bool = false,
++    trustedPythonRoot: String? = nil
+   ) throws {
+     guard let executable = argv.first, !executable.isEmpty, argv.count <= 128, !usePTY else {
+       throw DirectProcessError.invalidArgument
+@@ -76,6 +77,7 @@
+             argv: argv,
+             workingDirectory: workingDirectory,
+             environment: environment,
++            trustedPythonRoot: trustedPythonRoot,
+             onOutput: { output.append($0) }
+           )
+           self.backend = .container(container)
+diff --git a/Packages/BridgeCore/Sources/BridgeDirectCommand/WindowsAppContainerProcess.swift b/Packages/BridgeCore/Sources/BridgeDirectCommand/WindowsAppContainerProcess.swift
+--- a/Packages/BridgeCore/Sources/BridgeDirectCommand/WindowsAppContainerProcess.swift
++++ b/Packages/BridgeCore/Sources/BridgeDirectCommand/WindowsAppContainerProcess.swift
+@@ -50,6 +50,7 @@
+       argv: [String],
+       workingDirectory: String?,
+       environment: [String: String],
++      trustedPythonRoot: String? = nil,
+       onOutput: @escaping @Sendable (Data) -> Void
+     ) throws {
+       guard let executable = argv.first, !executable.isEmpty else {
+@@ -119,7 +120,7 @@
+       do {
+         runtimeImage = try WindowsDirectPythonRuntime.prepare(
+           original: executable,
+-          trustedRoot: ProcessInfo.processInfo.environment[WindowsDirectPythonRuntime.optInName],
++          trustedRoot: trustedPythonRoot,
+           workingDirectory: workingDirectory,
+           sid: sid)
+       } catch {
+diff --git a/Packages/BridgeCore/Sources/BridgeServiceHost/ServiceComposition.swift b/Packages/BridgeCore/Sources/BridgeServiceHost/ServiceComposition.swift
+--- a/Packages/BridgeCore/Sources/BridgeServiceHost/ServiceComposition.swift
++++ b/Packages/BridgeCore/Sources/BridgeServiceHost/ServiceComposition.swift
+@@ -227,7 +227,8 @@
+       isDeepSeekDesktopConnectorUpdateAvailable: { deepSeekDesktopInstaller.updateAvailable($0) },
+       directCommands: DirectCommandSessionManager(
+         orphanPIDFileURL: paths.supervisorScratchURL.appending(path: "direct-command-pids.txt"),
+-        historyFileURL: paths.rootURL.appending(path: "direct-command-history.json")
++        historyFileURL: paths.rootURL.appending(path: "direct-command-history.json"),
++          trustedPythonRoot: ServiceTrustedPythonRuntime.load(from: paths.rootURL)
+       ),
+       skillHub: skillHub
+     )
+diff --git a/Packages/BridgeCore/Tests/BridgeWindowsDirectRuntimeTests/BridgeWindowsDirectRuntimeTests.swift b/Packages/BridgeCore/Tests/BridgeWindowsDirectRuntimeTests/BridgeWindowsDirectRuntimeTests.swift
+--- a/Packages/BridgeCore/Tests/BridgeWindowsDirectRuntimeTests/BridgeWindowsDirectRuntimeTests.swift
++++ b/Packages/BridgeCore/Tests/BridgeWindowsDirectRuntimeTests/BridgeWindowsDirectRuntimeTests.swift
+@@ -67,6 +67,7 @@
+       argv: [original, "-I", "-B", "-S", "-c", source],
+       workingDirectory: work.path,
+       environment: DirectProcessLifetime.defaultEnvironment(),
++      trustedPythonRoot: URL(fileURLWithPath: original).deletingLastPathComponent().path,
+       onOutput: { output.append($0) })
+     defer { p.close() }
+     XCTAssertEqual(p.waitForExit(timeout: .seconds(45)), .exited(0))
+diff --git a/Packages/BridgeCore/Tests/BridgeWindowsDirectRuntimeTests/BridgeDirectServiceAcceptanceTests.swift b/Packages/BridgeCore/Tests/BridgeWindowsDirectRuntimeTests/BridgeDirectServiceAcceptanceTests.swift
+--- a/Packages/BridgeCore/Tests/BridgeWindowsDirectRuntimeTests/BridgeDirectServiceAcceptanceTests.swift
++++ b/Packages/BridgeCore/Tests/BridgeWindowsDirectRuntimeTests/BridgeDirectServiceAcceptanceTests.swift
+@@ -25,7 +25,7 @@
+   }
+ 
+   func testActualServiceDirectPolicyAndSQLiteReceipt() async throws {
+-    guard ProcessInfo.processInfo.environment["CODEX_BRIDGE_DIRECT_TRUSTED_PYTHON_ROOT"] != nil
++    guard let trustedRoot = ProcessInfo.processInfo.environment["CODEX_BRIDGE_DIRECT_TRUSTED_PYTHON_ROOT"]
+     else { throw XCTSkip("CI trusted Python path not configured") }
+     let fm = FileManager.default
+     let base = fm.temporaryDirectory.appendingPathComponent("BridgeDirectServiceFixture-\(UUID().uuidString)", isDirectory: true)
+@@ -65,6 +65,8 @@
+ print("DIRECT_SYNTHETIC_FIXTURE_OK",flush=True)
+ """#
+     try Data(script.utf8).write(to: module.appendingPathComponent("__main__.py"))
++    try fm.createDirectory(at: data, withIntermediateDirectories: true)
++    try JSONEncoder().encode(["root": trustedRoot]).write(to: data.appendingPathComponent("direct-trusted-python-runtime.json"))
+     let secret = FixtureSecrets()
+     let config = ServiceCompositionConfiguration(
+       appVersion: "3.5.0", dataRootURL: data,
+diff --git a/Packages/BridgeCore/Sources/BridgeServiceHost/ServiceTrustedPythonRuntime.swift b/Packages/BridgeCore/Sources/BridgeServiceHost/ServiceTrustedPythonRuntime.swift
+new file mode 100644
+--- /dev/null
++++ b/Packages/BridgeCore/Sources/BridgeServiceHost/ServiceTrustedPythonRuntime.swift
+@@ -0,0 +1,43 @@
++import Foundation
++#if os(Windows)
++  import WinSDK
++#endif
++
++/// Operator-local manifest; never a remote MCP argument or a PATH override.
++enum ServiceTrustedPythonRuntime {
++  private struct Manifest: Decodable { let root: String }
++
++  static func load(from dataRoot: URL) -> String? {
++    #if os(Windows)
++      let file = dataRoot.appendingPathComponent("direct-trusted-python-runtime.json")
++      let fm = FileManager.default
++      guard fm.fileExists(atPath: file.path) else { return nil }
++      do {
++        var current = file
++        while true {
++          let attributes = current.path.withCString(encodedAs: UTF16.self) { GetFileAttributesW($0) }
++          guard attributes != DWORD.max, attributes & DWORD(FILE_ATTRIBUTE_REPARSE_POINT) == 0
++          else { throw CocoaError(.fileReadNoPermission) }
++          let parent = current.deletingLastPathComponent()
++          let normalized = { (url: URL) in url.standardizedFileURL.path.replacingOccurrences(of: "/", with: "\\").trimmingCharacters(in: CharacterSet(charactersIn: "\\")).lowercased() }
++          if normalized(parent) == normalized(current) { break }
++          current = parent
++        }
++        let attributes = try fm.attributesOfItem(atPath: file.path)
++        guard attributes[.type] as? FileAttributeType == .typeRegular,
++          let count = (attributes[.size] as? NSNumber)?.intValue, (1...4096).contains(count)
++        else { throw CocoaError(.fileReadCorruptFile) }
++        let value = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: file)).root
++        guard value.range(of: #"^[A-Za-z]:[\\/]"#, options: .regularExpression) != nil,
++          !value.contains("\0"), !value.contains("\r"), !value.contains("\n")
++        else { throw CocoaError(.fileReadCorruptFile) }
++        return URL(fileURLWithPath: value, isDirectory: true).standardizedFileURL.path
++      } catch {
++        FileHandle.standardError.write(Data("[Bridge Direct] Invalid local trusted Python runtime manifest; isolated runtime not enabled.\n".utf8))
++        return nil
++      }
++    #else
++      return nil
++    #endif
++  }
++}

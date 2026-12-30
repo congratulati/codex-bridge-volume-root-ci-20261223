@@ -1,0 +1,143 @@
+diff --git a/Packages/BridgeCore/Package.swift b/Packages/BridgeCore/Package.swift
+--- a/Packages/BridgeCore/Package.swift
++++ b/Packages/BridgeCore/Package.swift
+@@ -376,7 +376,7 @@
+     ),
+     .testTarget(
+       name: "BridgeWindowsDirectRuntimeTests",
+-      dependencies: ["BridgeDirectCommand"]
++      dependencies: ["BridgeDirectCommand", "BridgeCodexRPC", "BridgeMCP", "BridgeSecurity", "BridgeServiceCore", "BridgeServiceHost"]
+     ),
+     .target(
+       name: "BridgeIPC",
+diff --git a/Packages/BridgeCore/Tests/BridgeWindowsDirectRuntimeTests/BridgeDirectServiceAcceptanceTests.swift b/Packages/BridgeCore/Tests/BridgeWindowsDirectRuntimeTests/BridgeDirectServiceAcceptanceTests.swift
+new file mode 100644
+--- /dev/null
++++ b/Packages/BridgeCore/Tests/BridgeWindowsDirectRuntimeTests/BridgeDirectServiceAcceptanceTests.swift
+@@ -0,0 +1,126 @@
++#if os(Windows)
++import BridgeCodexRPC
++import BridgeMCP
++import BridgeSecurity
++import BridgeServiceCore
++import BridgeServiceHost
++import Foundation
++import XCTest
++
++final class BridgeDirectServiceAcceptanceTests: XCTestCase {
++  private final class FixtureSecrets: SecretStore, @unchecked Sendable {
++    private let lock = NSLock()
++    private var values: [SecretReference: Data] = [:]
++    func store(_ secret: Data, for reference: SecretReference) throws {
++      lock.lock(); defer { lock.unlock() }; values[reference] = secret
++    }
++    func load(_ reference: SecretReference) throws -> Data {
++      lock.lock(); defer { lock.unlock() }
++      guard let value = values[reference] else { throw SecretStoreError.notFound }
++      return value
++    }
++    func remove(_ reference: SecretReference) throws {
++      lock.lock(); defer { lock.unlock() }; values.removeValue(forKey: reference)
++    }
++  }
++
++  func testActualServiceDirectPolicyAndSQLiteReceipt() async throws {
++    guard ProcessInfo.processInfo.environment["CODEX_BRIDGE_DIRECT_TRUSTED_PYTHON_ROOT"] != nil
++    else { throw XCTSkip("CI trusted Python path not configured") }
++    let fm = FileManager.default
++    let base = fm.temporaryDirectory.appendingPathComponent("BridgeDirectServiceFixture-\(UUID().uuidString)", isDirectory: true)
++    let data = base.appendingPathComponent("service-state", isDirectory: true)
++    let work = base.appendingPathComponent("work", isDirectory: true)
++    let module = work.appendingPathComponent("arw", isDirectory: true)
++    try fm.createDirectory(at: module, withIntermediateDirectories: true)
++    defer { try? fm.removeItem(at: base) }
++    try Data("synthetic service acceptance, not user data".utf8).write(to: base.appendingPathComponent("outside.txt"))
++    try Data().write(to: module.appendingPathComponent("__init__.py"))
++    let script = #"""
++import sqlite3, sys
++from pathlib import Path
++assert sys.argv[1] in ("init","list")
++runtime=Path(sys.executable).parent
++assert runtime.name=="runtime" and runtime.parent.name.startswith("CodexBridge.DirectPython.v2.")
++try:
++    (runtime/"unexpected.txt").write_text("unexpected")
++except OSError:
++    pass
++else:
++    raise RuntimeError("runtime write allowed")
++try:
++    (Path.cwd().parent/"outside.txt").read_text()
++except OSError:
++    pass
++else:
++    raise RuntimeError("outside read allowed")
++db=sqlite3.connect("synthetic-service-test.sqlite")
++if sys.argv[1]=="init":
++    db.execute("create table fixture(v int)")
++    db.execute("insert into fixture values (7)")
++    db.commit()
++else:
++    assert db.execute("select v from fixture").fetchone()==(7,)
++db.close()
++print("DIRECT_SYNTHETIC_FIXTURE_OK",flush=True)
++"""#
++    try Data(script.utf8).write(to: module.appendingPathComponent("__main__.py"))
++    let secret = FixtureSecrets()
++    let config = ServiceCompositionConfiguration(
++      appVersion: "3.5.0", dataRootURL: data,
++      clientInfo: .bridge(version: "3.5.0"),
++      synchronizeCodexProjects: false, mcpPort: 0,
++      appBundleURL: nil, legacyDataRootURL: nil, providerResourceRoot: nil)
++    let composition = try await ServiceComposition.make(configuration: config, secretStore: secret)
++    do {
++      let app = await composition.application
++      let projects = await composition.projects
++      let settings = await composition.settings
++      let project = try await projects.register(name: "Synthetic Direct fixture", rootURL: work)
++      let id = project.id.rawValue
++      try await settings.setDirectConfiguration(ServiceDirectConfiguration(
++        commandMode: .safe, allowedCommands: ["python -m arw"], deniedCommands: ["python -m arw forbidden"]))
++      let deadline = { ContinuousClock.now.advanced(by: .seconds(120)) }
++      func request(_ argv: [String]) -> MCPDirectExecRequest {
++        MCPDirectExecRequest(projectID: id, argv: argv, yieldTimeMS: 60_000, timeoutMS: 90_000)
++      }
++      try await settings.setDirectApprovalMode(.require)
++      do {
++        _ = try await app.serviceDirectExecCommand(request(["python","-m","arw","init"]), deadline: deadline())
++        XCTFail("Required approval was unexpectedly bypassed")
++      } catch let error as BridgeMCPQueryError {
++        guard case .approvalRequired = error else { throw error }
++      }
++      XCTAssertFalse(fm.fileExists(atPath: work.appendingPathComponent("synthetic-service-test.sqlite").path))
++      try await settings.setDirectApprovalMode(.auto)
++      for argv in [["python","-c","print(1)"],["python","-m","arw","forbidden"]] {
++        do {
++          _ = try await app.serviceDirectExecCommand(request(argv), deadline: deadline())
++          XCTFail("Unregistered or denied command was accepted")
++        } catch let error as BridgeMCPQueryError {
++          guard case .commandDenied = error else { throw error }
++        }
++      }
++      for subcommand in ["init","list"] {
++        let receipt = try await app.serviceDirectExecCommand(request(["python","-m","arw",subcommand]), deadline: deadline())
++        var result = try await app.serviceDirectReadCommand(sessionID: receipt.sessionID, deadline: deadline())
++        let limit = ContinuousClock.now.advanced(by: .seconds(90))
++        while result.status == "running" && ContinuousClock.now < limit {
++          try await Task.sleep(for: .milliseconds(100))
++          result = try await app.serviceDirectReadCommand(sessionID: receipt.sessionID, deadline: deadline())
++        }
++        XCTAssertTrue(receipt.sessionID.hasPrefix("dcmd-"))
++        XCTAssertEqual(result.exitCode, 0, result.head + result.tail)
++        XCTAssertTrue((result.head + result.tail).contains("DIRECT_SYNTHETIC_FIXTURE_OK"))
++        XCTAssertEqual(result.executionEnvironment?.childNetworkPolicy, "denied")
++        print("Actual Direct receipt: \(receipt.sessionID), command \(subcommand), exit \(result.exitCode ?? -999)")
++      }
++      XCTAssertTrue(fm.fileExists(atPath: work.appendingPathComponent("synthetic-service-test.sqlite").path))
++    } catch {
++      await composition.shutdown()
++      throw error
++    }
++    await composition.shutdown()
++  }
++}
++#endif
