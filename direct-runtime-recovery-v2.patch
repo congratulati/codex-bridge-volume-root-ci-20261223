@@ -1,0 +1,234 @@
+diff --git a/Packages/BridgeCore/Sources/BridgeDirectCommand/WindowsDirectPythonRuntime.swift b/Packages/BridgeCore/Sources/BridgeDirectCommand/WindowsDirectPythonRuntime.swift
+--- a/Packages/BridgeCore/Sources/BridgeDirectCommand/WindowsDirectPythonRuntime.swift
++++ b/Packages/BridgeCore/Sources/BridgeDirectCommand/WindowsDirectPythonRuntime.swift
+@@ -10,6 +10,11 @@
+     let executable: String
+     private let fm = FileManager.default
+     private var closed = false
++    private let stage: URL
++    private let lease: HANDLE
++    static let stagePrefix = "CodexBridge.DirectPython.v2."
++    private static let markerName = "runtime-ownership.txt"
++
+ 
+     static let optInName = "CODEX_BRIDGE_DIRECT_TRUSTED_PYTHON_ROOT"
+ 
+@@ -35,18 +40,33 @@
+       }
+       let base = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true).standardizedFileURL
+       try verifyAncestors(base)
+-      let root = base.appendingPathComponent(
+-        "CodexBridge.DirectPython.\(UUID().uuidString)", isDirectory: true)
++      let id = UUID()
++      let stage = base.appendingPathComponent(stagePrefix + id.uuidString, isDirectory: true)
++      let root = stage.appendingPathComponent("runtime", isDirectory: true)
+       if let workingDirectory {
+         let workspace = URL(fileURLWithPath: workingDirectory, isDirectory: true).standardizedFileURL
+-        guard !contains(workspace, root), !contains(root, workspace) else {
++        guard !contains(workspace, base), !contains(workspace, root),
++          !contains(stage, workspace) else {
+           throw DirectProcessError.sandboxUnavailable
+         }
+       }
+-      // Set a protected DACL at creation; inherited workspace grants cannot become runtime RW.
++      // A lease exists before any stage directory; abandoned images can be recovered without
++      // touching a live task or the installed runtime. The outer directory never grants the
++      // container access; its ownership marker is created before the inner runtime ACL.
++      recoverAbandoned(in: base)
++      guard let lease = acquireLease(id) else { throw DirectProcessError.sandboxUnavailable }
++      var committed = false
++      var stageCreated = false
++      defer {
++        if !committed {
++          if stageCreated { removeOwnedStage(stage, id: id) }
++          _ = CloseHandle(lease)
++        }
++      }
++      try createProtectedDirectory(stage, containerSID: nil)
++      stageCreated = true
++      try marker(id).write(to: stage.appendingPathComponent(markerName), options: .withoutOverwriting)
+       try createProtectedDirectory(root, containerSID: sid)
+-      var committed = false
+-      defer { if !committed { try? FileManager.default.removeItem(at: root) } }
+       let fm = FileManager.default
+       var bytes = 0
+       var files = 0
+@@ -113,22 +133,93 @@
+         throw DirectProcessError.sandboxUnavailable
+       }
+       committed = true
+-      return WindowsDirectPythonRuntime(root: root, executable: staged.path)
+-    }
+-
+-    private init(root: URL, executable: String) {
++      return WindowsDirectPythonRuntime(root: root, executable: staged.path, stage: stage, lease: lease)
++    }
++
++    private init(root: URL, executable: String, stage: URL, lease: HANDLE) {
+       self.root = root
+       self.executable = executable
+-    }
+-
+-    /// Only the newly created, protected snapshot is removed; no original ACL was touched.
+-    /// Crash recovery is a required release gate: this experimental candidate is not deployable.
++      self.stage = stage
++      self.lease = lease
++    }
++
++    /// Close the lease only after cleanup. A crashed process releases every handle in the kernel.
++    /// Recovery is confined to our versioned, marked snapshots; no original ACL is modified.
+     func close() {
+       guard !closed else { return }
+       closed = true
+-      try? fm.removeItem(at: root)
++      if let id = Self.stageID(stage) { Self.removeOwnedStage(stage, id: id) }
++      _ = CloseHandle(lease)
+     }
+     deinit { close() }
++
++    static func acquireLease(_ id: UUID) -> HANDLE? {
++      let name = "Global\\CodexBridge.DirectPythonLease." + id.uuidString
++      let (handle, error) = name.withCString(encodedAs: UTF16.self) { value in
++        SetLastError(0)
++        let result = CreateMutexW(nil, false, value)
++        return (result, GetLastError())
++      }
++      guard let handle else { return nil }
++      guard error == 0 else {
++        _ = CloseHandle(handle)
++        return nil
++      }
++      return handle
++    }
++
++    private static func stageID(_ stage: URL) -> UUID? {
++      let name = stage.lastPathComponent
++      guard name.hasPrefix(stagePrefix), let id = UUID(uuidString: String(name.dropFirst(stagePrefix.count))),
++        name == stagePrefix + id.uuidString else { return nil }
++      return id
++    }
++
++    static func marker(_ id: UUID) -> Data {
++      Data(("CodexBridge.DirectPython.v2\\n" + id.uuidString + "\\n").utf8)
++    }
++
++    static func recoverAbandoned(in base: URL) {
++      guard (try? verifyAncestors(base)) != nil,
++        let items = try? FileManager.default.contentsOfDirectory(at: base, includingPropertiesForKeys: nil)
++      else { return }
++      for stage in items {
++        guard let id = stageID(stage), let lease = acquireLease(id) else { continue }
++        removeOwnedStage(stage, id: id)
++        _ = CloseHandle(lease)
++      }
++    }
++
++    private static func removeOwnedStage(_ stage: URL, id: UUID) {
++      let fm = FileManager.default
++      let ownership = stage.appendingPathComponent(markerName)
++      do {
++        guard stageID(stage) == id else { return }
++        try verifyAncestors(stage)
++        try verifyNoReparse(ownership)
++        guard let bytes = (try fm.attributesOfItem(atPath: ownership.path)[.size] as? NSNumber)?.intValue,
++          bytes == marker(id).count,
++          try Data(contentsOf: ownership) == marker(id) else { return }
++        // The child cannot write here. Reject any unexpected reparse point, never follow it.
++        var count = 0
++        func inspect(_ directory: URL) throws {
++          try verifyNoReparse(directory)
++          for item in try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
++            count += 1
++            guard count < 40_000 else { throw DirectProcessError.sandboxUnavailable }
++            try verifyNoReparse(item)
++            let type = try fm.attributesOfItem(atPath: item.path)[.type] as? FileAttributeType
++            if type == .typeDirectory { try inspect(item) }
++            else if type != .typeRegular { throw DirectProcessError.sandboxUnavailable }
++          }
++        }
++        try inspect(stage)
++        try fm.removeItem(at: stage)
++      } catch {
++        // Locked images may survive briefly after a crash; retry on next Direct start.
++        FileHandle.standardError.write(Data("[Bridge Direct] Isolated runtime cleanup deferred.\\n".utf8))
++      }
++    }
+ 
+     private static func verifyNoReparse(_ url: URL) throws {
+       let attr = url.path.withCString(encodedAs: UTF16.self) { GetFileAttributesW($0) }
+@@ -188,11 +279,14 @@
+       return try sidString(sid)
+     }
+ 
+-    private static func createProtectedDirectory(_ url: URL, containerSID: PSID) throws {
++    private static func createProtectedDirectory(_ url: URL, containerSID: PSID?) throws {
+       let user = try currentUserSID()
+-      let container = try sidString(containerSID)
+       // No ALL APPLICATION PACKAGES, no capabilities, no source-tree grant.
+-      let sddl = "D:P(A;OICI;GA;;;\(user))(A;OICI;GA;;;SY)(A;OICI;GRGX;;;\(container))"
++      var sddl = "D:P(A;OICI;GA;;;\(user))(A;OICI;GA;;;SY)"
++      if let containerSID {
++        let container = try sidString(containerSID)
++        sddl += "(A;OICI;GRGX;;;\(container))"
++      }
+       var descriptor: PSECURITY_DESCRIPTOR?
+       let ok = sddl.withCString(encodedAs: UTF16.self) {
+         ConvertStringSecurityDescriptorToSecurityDescriptorW($0, DWORD(1), &descriptor, nil)
+diff --git a/Packages/BridgeCore/Tests/BridgeWindowsDirectRuntimeTests/BridgeWindowsDirectRuntimeTests.swift b/Packages/BridgeCore/Tests/BridgeWindowsDirectRuntimeTests/BridgeWindowsDirectRuntimeTests.swift
+--- a/Packages/BridgeCore/Tests/BridgeWindowsDirectRuntimeTests/BridgeWindowsDirectRuntimeTests.swift
++++ b/Packages/BridgeCore/Tests/BridgeWindowsDirectRuntimeTests/BridgeWindowsDirectRuntimeTests.swift
+@@ -1,7 +1,8 @@
+ #if os(Windows)
+ import Foundation
+ import XCTest
+-import BridgeDirectCommand
++@testable import BridgeDirectCommand
++import WinSDK
+ 
+ final class BridgeWindowsDirectRuntimeTests: XCTestCase {
+   final class Output: @unchecked Sendable {
+@@ -36,7 +37,7 @@
+ work=Path.cwd()
+ runtime=Path(sys.executable).parent
+ print("RUNTIME="+str(runtime), flush=True)
+-assert runtime.name.startswith("CodexBridge.DirectPython.")
++assert runtime.name=="runtime" and runtime.parent.name.startswith("CodexBridge.DirectPython.v2.")
+ db=sqlite3.connect("fixture.sqlite")
+ db.execute("create table t(v int)")
+ db.execute("insert into t values (7)")
+@@ -80,6 +81,35 @@
+     XCTAssertTrue(FileManager.default.fileExists(atPath: stage))
+     p.close()
+     XCTAssertFalse(FileManager.default.fileExists(atPath: stage))
++    XCTAssertFalse(FileManager.default.fileExists(atPath: URL(fileURLWithPath: stage).deletingLastPathComponent().path))
+   }
++  func testRecoverySkipsActiveLeaseAndUnmarkedDirectories() throws {
++    let fm = FileManager.default
++    let base = fm.temporaryDirectory.appendingPathComponent("BridgeLeaseTest-\(UUID().uuidString)", isDirectory: true)
++    try fm.createDirectory(at: base, withIntermediateDirectories: false)
++    defer { try? fm.removeItem(at: base) }
++    func fixture(_ id: UUID, marked: Bool) throws -> URL {
++      let stage = base.appendingPathComponent(WindowsDirectPythonRuntime.stagePrefix + id.uuidString, isDirectory: true)
++      try fm.createDirectory(at: stage, withIntermediateDirectories: false)
++      if marked {
++        try WindowsDirectPythonRuntime.marker(id).write(to: stage.appendingPathComponent("runtime-ownership.txt"))
++      }
++      return stage
++    }
++    let running = UUID()
++    let lease = try XCTUnwrap(WindowsDirectPythonRuntime.acquireLease(running))
++    let active = try fixture(running, marked: true)
++    let orphan = try fixture(UUID(), marked: true)
++    let unrelated = try fixture(UUID(), marked: false)
++    WindowsDirectPythonRuntime.recoverAbandoned(in: base)
++    XCTAssertTrue(fm.fileExists(atPath: active.path))
++    XCTAssertFalse(fm.fileExists(atPath: orphan.path))
++    XCTAssertTrue(fm.fileExists(atPath: unrelated.path))
++    _ = CloseHandle(lease)
++    WindowsDirectPythonRuntime.recoverAbandoned(in: base)
++    XCTAssertFalse(fm.fileExists(atPath: active.path))
++    XCTAssertTrue(fm.fileExists(atPath: unrelated.path))
++  }
++
+ }
+ #endif

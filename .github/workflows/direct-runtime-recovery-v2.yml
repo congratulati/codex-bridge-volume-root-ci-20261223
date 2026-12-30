@@ -1,0 +1,138 @@
+name: Windows Direct Python runtime recovery regression
+'on':
+  workflow_dispatch:
+  push:
+    branches: [direct-python-runtime-ci-20261230]
+    paths: ['direct-runtime-recovery-v2.patch', '.github/workflows/direct-runtime-recovery-v2.yml']
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: windows-latest
+    timeout-minutes: 75
+    env:
+      SWIFT_VERSION: 6.3.3
+      TARGET_TRIPLE: x86_64-unknown-windows-msvc
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        path: ci-input
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      with:
+        repository: Fanch-hui/codex-bridge
+        ref: 972c0fca82460260da721da91f7704ffc0c7122f
+        path: upstream
+        persist-credentials: false
+    - name: Verify exact base and candidate hash before applying
+      shell: pwsh
+      run: |
+        $src=Join-Path $env:GITHUB_WORKSPACE 'upstream'
+        $patch=Join-Path $env:GITHUB_WORKSPACE 'ci-input\gemini-consult-v3.patch'
+        if ((git -C $src rev-parse HEAD).Trim() -ne '972c0fca82460260da721da91f7704ffc0c7122f') { throw 'Upstream mismatch' }
+        if ((Get-FileHash -LiteralPath $patch -Algorithm SHA256).Hash -ne '81FB8C276C079C85B7530D2B63F43D1F2FD75498F57BF0D444136880D38577F5') { throw 'Candidate hash mismatch' }
+        git -C $src apply --check $patch
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        git -C $src apply $patch
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        foreach ($candidate in @(
+          @{File='stored-drive-root-revalidation.patch';Hash='D4AB933DD8637ABB5A1C047AA96A192EE17134A46E2B95A1D51593E61151DA21'},
+          @{File='dsh-v3-repair.patch';Hash='96A943E03B05FFA8A3AE7AF6A6C2C4B9DC59BB7F27F0D453B09402EBD24F15A7'}
+        )) {
+          $p=Join-Path $env:GITHUB_WORKSPACE ("ci-input\" + $candidate.File)
+          if ((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash -ne $candidate.Hash) { throw 'Candidate hash mismatch' }
+          git -C $src apply --check $p
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C $src apply $p
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
+        $direct=Join-Path $env:GITHUB_WORKSPACE 'ci-input\direct-python-runtime-candidate.patch'
+        if ((Get-FileHash -LiteralPath $direct -Algorithm SHA256).Hash -ne '5BF382BE30CFC757D847C78EB8AE3B0DD31CB3BB79A78D104348EC7C796A8BB4') { throw 'Direct candidate hash mismatch' }
+        git -C $src apply --check $direct
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        git -C $src apply $direct
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $second=Join-Path $env:GITHUB_WORKSPACE 'ci-input\direct-runtime-recovery-v2.patch'
+        if ((Get-FileHash -LiteralPath $second -Algorithm SHA256).Hash -ne '41C39DB0CE124FBD11592AABC71A9C10C1EAFF0801075559F9327E3674BDC468') { throw 'Recovery patch hash mismatch' }
+        git -C $src apply --check $second
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        git -C $src apply $second
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        git -C $src diff --check
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    - name: Install Swift toolchain
+      shell: pwsh
+      run: '& "$env:GITHUB_WORKSPACE\upstream\.github\scripts\setup-windows-swift.ps1" -Version $env:SWIFT_VERSION'
+    - name: Install SQLite via vcpkg (for GRDB)
+      shell: pwsh
+      run: |
+        $triplet = "x64-windows"
+        & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install "sqlite3:$triplet"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $archDir = "x64"
+        $vsRoot = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" `
+          -latest -property installationPath | Select-Object -First 1
+        . "$env:GITHUB_WORKSPACE\upstream\Scripts\windows-build-environment.ps1"
+        $buildEnvironment = Get-WindowsBuildEnvironment -Architecture $archDir
+        $vcpkgRoot = "$env:VCPKG_INSTALLATION_ROOT\installed\$triplet"
+        $vcpkgBin = Join-Path $vcpkgRoot "bin"
+        $msvcInclude = Get-WindowsMSVCIncludePath -IncludeDirectory $buildEnvironment.IncludePaths[0] `
+          -SDKRoot $env:SDKROOT -StagingDirectory (Join-Path $env:RUNNER_TEMP "bridge-msvc-$archDir/include")
+        $includePaths = @((Join-Path $vcpkgRoot "include"), $msvcInclude) + @($buildEnvironment.IncludePaths | Select-Object -Skip 1)
+        Add-Content $env:GITHUB_ENV "INCLUDE=$($includePaths -join ';')"
+        $targetLibraryPaths = (@((Join-Path $vcpkgRoot "lib")) + $buildEnvironment.LibraryPaths) -join ";"
+        Add-Content $env:GITHUB_ENV "TARGET_LIBRARY_PATHS=$targetLibraryPaths"
+        . "$env:GITHUB_WORKSPACE\upstream\Scripts\windows-portable-support.ps1"
+        $expectedMachine = if ($archDir -eq "arm64") { [UInt16]0xAA64 } else { [UInt16]0x8664 }
+        if ((Get-PEMachine (Join-Path $vcpkgBin "sqlite3.dll")) -ne $expectedMachine) {
+          throw "SQLite runtime architecture does not match $archDir."
+        }
+        $vcRedistRoot = Get-ChildItem "$vsRoot\VC\Redist\MSVC" -Directory |
+          Where-Object { $_.Name -match "^[0-9]+(?:\.[0-9]+)+$" } |
+          Sort-Object { [version]$_.Name } -Descending |
+          Select-Object -First 1 -ExpandProperty FullName
+        if (-not $vcRedistRoot) { throw "Visual C++ Redistributable files are unavailable." }
+        Add-Content $env:GITHUB_ENV "CODEX_BRIDGE_VC_REDIST_ROOT=$vcRedistRoot"
+        Write-Host "LIB=$targetLibraryPaths"
+        Add-Content $env:GITHUB_ENV "LIB=$targetLibraryPaths"
+        if (-not (Test-Path (Join-Path $vcpkgBin "sqlite3.dll"))) {
+          throw "SQLite runtime is unavailable: $vcpkgBin\sqlite3.dll"
+        }
+        Add-Content $env:GITHUB_PATH $vcpkgBin
+    - name: Compile Windows application resources
+      shell: pwsh
+      run: |
+        $resourceOutput = Join-Path $env:GITHUB_WORKSPACE "upstream\.build\windows-resources\CodexBridgeWindowsApp.res"
+        & "$env:GITHUB_WORKSPACE\upstream\Scripts\compile-windows-resources.ps1" -OutputPath $resourceOutput
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Add-Content $env:GITHUB_ENV "CODEX_BRIDGE_WINDOWS_RESOURCE=$resourceOutput"
+    - name: Resolve SwiftPM dependencies
+      shell: pwsh
+      run: |
+        swift package --package-path upstream/Packages/BridgeCore resolve
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - name: Run native Direct runtime sandbox test on ordinary CPython
+      working-directory: upstream/Packages/BridgeCore
+      shell: pwsh
+      run: |
+        . "$env:GITHUB_WORKSPACE\upstream\Scripts\windows-swift-arguments.ps1"
+        $swiftArguments = @(Get-WindowsSwiftArguments -VcpkgInstalledRoot "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows" -TargetTriple $env:TARGET_TRIPLE -LibraryPaths ($env:TARGET_LIBRARY_PATHS -split ';'))
+        $env:CODEX_BRIDGE_DIRECT_TRUSTED_PYTHON_ROOT = Split-Path -Parent (Get-Command python.exe).Source
+        $logs = Join-Path $env:GITHUB_WORKSPACE 'BridgeCI-Evidence'
+        New-Item -ItemType Directory -Path $logs -Force | Out-Null
+        $PSNativeCommandUseErrorActionPreference = $false
+        swift test @swiftArguments --filter BridgeWindowsDirectRuntimeTests 2>&1 | Tee-Object -FilePath (Join-Path $logs 'swift-direct-runtime-tests.txt')
+        $rc=$LASTEXITCODE;Add-Content -LiteralPath (Join-Path $logs 'swift-direct-runtime-tests.txt') "exit=$rc";if($rc -ne 0){exit $rc}
+        $log=Get-Content (Join-Path $logs 'swift-direct-runtime-tests.txt') -Raw
+        if ($log -notmatch 'testIsolatedPythonSQLiteChildAndBoundary.*passed') { throw 'Required native sandbox test not observed' }
+        if ($log -notmatch 'testRecoverySkipsActiveLeaseAndUnmarkedDirectories.*passed') { throw 'Required recovery regression not observed' }
+    - uses: actions/upload-artifact@v4
+      if: ${{ always() }}
+      with:
+        name: direct-python-v2-recovery-evidence
+        path: BridgeCI-Evidence
+        retention-days: 7
+        if-no-files-found: warn
