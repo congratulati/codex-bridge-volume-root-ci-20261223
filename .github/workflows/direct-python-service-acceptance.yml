@@ -9,7 +9,7 @@ permissions:
 jobs:
   validate:
     runs-on: windows-latest
-    timeout-minutes: 75
+    timeout-minutes: 120
     env:
       SWIFT_VERSION: 6.3.3
       TARGET_TRIPLE: x86_64-unknown-windows-msvc
@@ -173,10 +173,27 @@ jobs:
         $PSNativeCommandUseErrorActionPreference = $false
         swift --version 2>&1 | Tee-Object -FilePath (Join-Path $logs 'swift-version.txt')
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        swift build @swiftArguments -c release --product codex-bridge-windows-app 2>&1 | Tee-Object -FilePath (Join-Path $logs 'windows-app-build.txt')
-        $rc=$LASTEXITCODE;Add-Content -LiteralPath (Join-Path $logs 'windows-app-build.txt') "exit=$rc";if($rc -ne 0){exit $rc}
-        swift build @swiftArguments -c release --product codex-bridge-service 2>&1 | Tee-Object -FilePath (Join-Path $logs 'windows-service-build.txt')
-        $rc=$LASTEXITCODE;Add-Content -LiteralPath (Join-Path $logs 'windows-service-build.txt') "exit=$rc";if($rc -ne 0){exit $rc}
+        # A Windows SwiftBuild resource Touch failed on a transient sharing violation.
+        # Lower build concurrency, preserve per-attempt logs, and retry only that exact failure once.
+        foreach ($target in @(
+          @{Product='codex-bridge-windows-app';Log='windows-app-build.txt'},
+          @{Product='codex-bridge-service';Log='windows-service-build.txt'}
+        )) {
+          $logPath=Join-Path $logs $target.Log
+          swift build @swiftArguments -c release --jobs 2 --product $target.Product 2>&1 | Tee-Object -FilePath $logPath
+          $rc=$LASTEXITCODE
+          Add-Content -LiteralPath $logPath "attempt1_exit=$rc"
+          if ($rc -ne 0) {
+            $firstLog=Get-Content -LiteralPath $logPath -Raw
+            if ($firstLog -notmatch 'The process cannot access the file because it is being used by another process.' -or $firstLog -notmatch 'error: Touch') { exit $rc }
+            Start-Sleep -Seconds 5
+            Copy-Item -LiteralPath $logPath -Destination ($logPath + '.attempt1.txt')
+            swift build @swiftArguments -c release --jobs 1 --product $target.Product 2>&1 | Tee-Object -FilePath $logPath
+            $rc=$LASTEXITCODE
+          }
+          Add-Content -LiteralPath $logPath "exit=$rc"
+          if ($rc -ne 0) { exit $rc }
+        }
     - name: Run native consultation catalog and receipt tests
       working-directory: upstream/Packages/BridgeCore
       shell: pwsh
@@ -235,7 +252,7 @@ jobs:
         $patchHash = (Get-FileHash (Join-Path $env:GITHUB_WORKSPACE 'ci-input\gemini-consult-v3.patch') -Algorithm SHA256).Hash.ToLower()
         $aHash=(Get-FileHash (Join-Path $env:GITHUB_WORKSPACE 'ci-input\stored-drive-root-revalidation.patch') -Algorithm SHA256).Hash.ToLower()
         $repairHash=(Get-FileHash (Join-Path $env:GITHUB_WORKSPACE 'ci-input\dsh-v3-repair.patch') -Algorithm SHA256).Hash.ToLower()
-        "base=$base","patch_sha256=$patchHash","root_patch_sha256=$aHash","repair_patch_sha256=$repairHash","runner=$env:RUNNER_OS","swift=$env:SWIFT_VERSION","target=$env:TARGET_TRIPLE","direct_candidate_experimental=true","direct_v2_sha256=41c39db0ce124fbd11592aabc71a9c10c1eaff0801075559f9327e3674bdc468","direct_v3_sha256=19e536f831e3a97a5c502014bbdf2ee3e604fa318055e8f5de0e4e607c1b607d","direct_v4_sha256=579855a3eca15fd136e530e7745786e2a70777839963e83ec0583a1d327beac3","not_installable_without_verified_runtime_manifest=true" | Set-Content (Join-Path $candidate 'build-info.txt')
+        "base=$base","patch_sha256=$patchHash","root_patch_sha256=$aHash","repair_patch_sha256=$repairHash","runner=$env:RUNNER_OS","swift=$env:SWIFT_VERSION","target=$env:TARGET_TRIPLE","direct_candidate_experimental=true","direct_v2_sha256=41c39db0ce124fbd11592aabc71a9c10c1eaff0801075559f9327e3674bdc468","direct_v3_sha256=19e536f831e3a97a5c502014bbdf2ee3e604fa318055e8f5de0e4e607c1b607d","direct_v4_sha256=579855a3eca15fd136e530e7745786e2a70777839963e83ec0583a1d327beac3","direct_v5_sha256=b01f79f1d26ce5bb90bb3a20991f07b100bc1c3551e8b9f7c5f39b947ed93dc1","direct_v6_sha256=86dc4b4e1111d76fe20140c9b834fd7aa88edb4e683b65a7c14d568f6883d139","direct_v7_sha256=683fa18f2feffca44e4646a9ace2f9b0c7621f98639e94e86754fa8de29312b7","not_installable_without_verified_runtime_manifest=true" | Set-Content (Join-Path $candidate 'build-info.txt')
         $hashes = Get-ChildItem $candidate -File -Recurse | Get-FileHash -Algorithm SHA256 | ForEach-Object {
           $_.Hash.ToLower() + '  ' + [IO.Path]::GetRelativePath($candidate, $_.Path)
         }
