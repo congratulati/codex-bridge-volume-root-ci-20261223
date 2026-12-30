@@ -1,0 +1,433 @@
+diff --git a/Packages/BridgeCore/Sources/BridgeDirectCommand/WindowsAppContainerProcess.swift b/Packages/BridgeCore/Sources/BridgeDirectCommand/WindowsAppContainerProcess.swift
+--- a/Packages/BridgeCore/Sources/BridgeDirectCommand/WindowsAppContainerProcess.swift
++++ b/Packages/BridgeCore/Sources/BridgeDirectCommand/WindowsAppContainerProcess.swift
+@@ -14,6 +14,7 @@
+     private let containerName: String
+     private let appContainerSid: PSID
+     private let accessGrantedPath: String?
++    private let runtimeImage: WindowsDirectPythonRuntime?
+     private let reader: OutputReader
+     private let lock = NSLock()
+     private var closed = false
+@@ -114,6 +115,21 @@
+       }
+       self.accessGrantedPath = accessGrantedPath
+ 
++      let runtimeImage: WindowsDirectPythonRuntime?
++      do {
++        runtimeImage = try WindowsDirectPythonRuntime.prepare(
++          original: executable,
++          trustedRoot: ProcessInfo.processInfo.environment[WindowsDirectPythonRuntime.optInName],
++          workingDirectory: workingDirectory,
++          sid: sid)
++      } catch {
++        Self.cleanupProfile(name: uniqueName, accessPath: accessGrantedPath, sid: sid)
++        throw error
++      }
++      self.runtimeImage = runtimeImage
++      var runtimeOwnedByProcess = false
++      defer { if !runtimeOwnedByProcess { runtimeImage?.close() } }
++
+       var stdinRead: HANDLE?
+       var stdinWrite: HANDLE?
+       var stdoutRead: HANDLE?
+@@ -265,9 +281,18 @@
+       startupInfoEx.StartupInfo.dwFlags = DWORD(STARTF_USESTDHANDLES)
+       startupInfoEx.lpAttributeList = attrList
+ 
+-      let commandLineStr = Self.windowsCommandLine(argv)
++      var launchArgv = argv
++      var childEnvironment = environment
++      if let runtimeImage {
++        // The policy and original executable identity have already been checked by the service.
++        // Arguments after argv[0] are identical; this is a byte-identical isolated runtime image.
++        launchArgv[0] = runtimeImage.executable
++        let pathKey = childEnvironment.keys.first { $0.caseInsensitiveCompare("PATH") == .orderedSame } ?? "PATH"
++        childEnvironment[pathKey] = runtimeImage.root.path + ";" + (childEnvironment[pathKey] ?? "")
++      }
++      let commandLineStr = Self.windowsCommandLine(launchArgv)
+       var commandLineW = Array(commandLineStr.utf16) + [WCHAR(0)]
+-      let envBlock = Self.windowsEnvironmentBlock(environment)
++      let envBlock = Self.windowsEnvironmentBlock(childEnvironment)
+ 
+       var processInfo = PROCESS_INFORMATION()
+       let created = commandLineW.withUnsafeMutableBufferPointer { cmdBuf in
+@@ -385,6 +410,7 @@
+       let pipeReader = OutputReader(handle: outRead, onOutput: onOutput)
+       self.reader = pipeReader
+       pipeReader.start()
++      runtimeOwnedByProcess = true
+     }
+ 
+     deinit {
+@@ -480,6 +506,7 @@
+         cachedTermination = termination
+         lock.unlock()
+         reader.waitUntilFinished()
++        reader.reportLoaderFailure(exitCode)
+         return termination
+       }
+       return nil
+@@ -510,6 +537,7 @@
+         cachedTermination = termination
+         lock.unlock()
+         reader.waitUntilFinished()
++        reader.reportLoaderFailure(exitCode)
+         return termination
+       }
+       return nil
+@@ -550,18 +578,20 @@
+       lock.unlock()
+ 
+       if inWrite != INVALID_HANDLE_VALUE { _ = CloseHandle(inWrite) }
++      if proc != INVALID_HANDLE_VALUE { _ = TerminateProcess(proc, 1) }
++      if job != INVALID_HANDLE_VALUE { _ = CloseHandle(job) }
+       if proc != INVALID_HANDLE_VALUE {
+-        _ = TerminateProcess(proc, 1)
++        _ = WaitForSingleObject(proc, 5_000)
+         _ = CloseHandle(proc)
+       }
+       if thread != INVALID_HANDLE_VALUE { _ = CloseHandle(thread) }
+-      if job != INVALID_HANDLE_VALUE { _ = CloseHandle(job) }
+       reader.waitUntilFinished()
+       Self.cleanupProfile(
+         name: name,
+         accessPath: accessGrantedPath,
+         sid: appContainerSid
+       )
++      runtimeImage?.close()
+     }
+ 
+     private static func windowsCommandLine(_ arguments: [String]) -> String {
+@@ -619,6 +649,12 @@
+         }
+       }
+ 
++      func reportLoaderFailure(_ code: DWORD) {
++        if code == 0xC000_0135 {
++          onOutput(Data("\n[Bridge Direct] Windows loader STATUS_DLL_NOT_FOUND (0xC0000135); verify runtime DLL search and AppContainer read/execute access. No command-policy retry was performed.\n".utf8))
++        }
++      }
++
+       private func run() {
+         var bytes = [UInt8](repeating: 0, count: 16 * 1024)
+         while true {
+diff --git a/Packages/BridgeCore/Sources/BridgeDirectCommand/WindowsDirectPythonRuntime.swift b/Packages/BridgeCore/Sources/BridgeDirectCommand/WindowsDirectPythonRuntime.swift
+new file mode 100644
+--- /dev/null
++++ b/Packages/BridgeCore/Sources/BridgeDirectCommand/WindowsDirectPythonRuntime.swift
+@@ -0,0 +1,210 @@
++#if os(Windows)
++  import Foundation
++  import WinSDK
++
++  /// Experimental, explicitly operator-selected stdlib runtime snapshot.
++  /// The Direct policy resolves and authorizes the original executable before this is called.
++  /// Never grants capabilities to the installed runtime or changes the command's arguments.
++  final class WindowsDirectPythonRuntime: @unchecked Sendable {
++    let root: URL
++    let executable: String
++    private let fm = FileManager.default
++    private var closed = false
++
++    static let optInName = "CODEX_BRIDGE_DIRECT_TRUSTED_PYTHON_ROOT"
++
++    static func prepare(
++      original: String, trustedRoot: String?, workingDirectory: String?, sid: PSID
++    ) throws -> WindowsDirectPythonRuntime? {
++      guard let trustedRoot, !trustedRoot.isEmpty else { return nil }
++      let name = URL(fileURLWithPath: original).lastPathComponent.lowercased()
++      guard name == "python.exe" else { return nil }
++      let source = URL(fileURLWithPath: trustedRoot, isDirectory: true).standardizedFileURL
++      let exe = URL(fileURLWithPath: original).standardizedFileURL
++      guard samePath(exe.deletingLastPathComponent(), source),
++        samePath(source.appendingPathComponent("python.exe"), exe)
++      else { return nil }
++      try verifyAncestors(source)
++      try verifyNoReparse(exe)
++      if let workingDirectory {
++        let workspace = URL(fileURLWithPath: workingDirectory, isDirectory: true).standardizedFileURL
++        // A source inside the writable project is not a trusted runtime.
++        guard !contains(workspace, source), !contains(source, workspace) else {
++          throw DirectProcessError.sandboxUnavailable
++        }
++      }
++      let base = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true).standardizedFileURL
++      try verifyAncestors(base)
++      let root = base.appendingPathComponent(
++        "CodexBridge.DirectPython.\(UUID().uuidString)", isDirectory: true)
++      if let workingDirectory {
++        let workspace = URL(fileURLWithPath: workingDirectory, isDirectory: true).standardizedFileURL
++        guard !contains(workspace, root), !contains(root, workspace) else {
++          throw DirectProcessError.sandboxUnavailable
++        }
++      }
++      // Set a protected DACL at creation; inherited workspace grants cannot become runtime RW.
++      try createProtectedDirectory(root, containerSID: sid)
++      var committed = false
++      defer { if !committed { try? FileManager.default.removeItem(at: root) } }
++      let fm = FileManager.default
++      var bytes = 0
++      var files = 0
++      func copy(_ input: URL, _ output: URL) throws {
++        try verifyNoReparse(input)
++        let a = try fm.attributesOfItem(atPath: input.path)
++        guard a[.type] as? FileAttributeType == .typeRegular,
++          let size = (a[.size] as? NSNumber)?.intValue,
++          size >= 0, size <= 128 * 1024 * 1024,
++          bytes <= 512 * 1024 * 1024 - size, files < 20_000
++        else { throw DirectProcessError.sandboxUnavailable }
++        let data = try Data(contentsOf: input)
++        guard data.count == size else { throw DirectProcessError.sandboxUnavailable }
++        try data.write(to: output, options: .withoutOverwriting)
++        bytes += size
++        files += 1
++      }
++      try copy(exe, root.appendingPathComponent("python.exe"))
++      for item in try fm.contentsOfDirectory(at: source, includingPropertiesForKeys: nil) {
++        if item.pathExtension.lowercased() == "dll" {
++          try copy(item, root.appendingPathComponent(item.lastPathComponent))
++        }
++      }
++      let skipped = Set(["site-packages", "__pycache__", "test", "tests", "idlelib", "tkinter",
++        "turtledemo", "ensurepip"])
++      let allowed = Set(["py", "pyd", "dll", "txt", "json", "dat", "pem", "csv", "h"])
++      func copyTree(_ from: URL, _ to: URL) throws {
++        try verifyNoReparse(from)
++        try fm.createDirectory(at: to, withIntermediateDirectories: false)
++        for item in try fm.contentsOfDirectory(at: from, includingPropertiesForKeys: nil) {
++          let name = item.lastPathComponent
++          if skipped.contains(name.lowercased()) || name.hasPrefix(".") { continue }
++          try verifyNoReparse(item)
++          let type = try fm.attributesOfItem(atPath: item.path)[.type] as? FileAttributeType
++          if type == .typeDirectory {
++            try copyTree(item, to.appendingPathComponent(name, isDirectory: true))
++          } else if type == .typeRegular && allowed.contains(item.pathExtension.lowercased()) {
++            try copy(item, to.appendingPathComponent(name))
++          }
++        }
++      }
++      let lib = source.appendingPathComponent("Lib", isDirectory: true)
++      guard fm.fileExists(atPath: lib.appendingPathComponent("os.py").path),
++        fm.fileExists(atPath: lib.appendingPathComponent("encodings/__init__.py").path)
++      else { throw DirectProcessError.sandboxUnavailable }
++      try copyTree(lib, root.appendingPathComponent("Lib", isDirectory: true))
++      let dlls = source.appendingPathComponent("DLLs", isDirectory: true)
++      if fm.fileExists(atPath: dlls.path) {
++        try copyTree(dlls, root.appendingPathComponent("DLLs", isDirectory: true))
++      }
++      // Conda stores the SQLite dependency here; standard CPython commonly has it under DLLs.
++      let dependencyDirectory = source.appendingPathComponent("Library/bin", isDirectory: true)
++      for name in ["sqlite3.dll", "libcrypto-3-x64.dll", "libssl-3-x64.dll",
++                   "libffi-8.dll", "ffi.dll", "libbz2.dll", "liblzma.dll"] {
++        let input = dependencyDirectory.appendingPathComponent(name)
++        let output = root.appendingPathComponent(name)
++        if fm.fileExists(atPath: input.path) && !fm.fileExists(atPath: output.path) {
++          try verifyAncestors(dependencyDirectory)
++          try copy(input, output)
++        }
++      }
++      let staged = root.appendingPathComponent("python.exe")
++      guard try Data(contentsOf: exe) == Data(contentsOf: staged) else {
++        throw DirectProcessError.sandboxUnavailable
++      }
++      committed = true
++      return WindowsDirectPythonRuntime(root: root, executable: staged.path)
++    }
++
++    private init(root: URL, executable: String) {
++      self.root = root
++      self.executable = executable
++    }
++
++    /// Only the newly created, protected snapshot is removed; no original ACL was touched.
++    /// Crash recovery is a required release gate: this experimental candidate is not deployable.
++    func close() {
++      guard !closed else { return }
++      closed = true
++      try? fm.removeItem(at: root)
++    }
++    deinit { close() }
++
++    private static func verifyNoReparse(_ url: URL) throws {
++      let attr = url.path.withCString(encodedAs: UTF16.self) { GetFileAttributesW($0) }
++      guard attr != DWORD.max, attr & DWORD(FILE_ATTRIBUTE_REPARSE_POINT) == 0 else {
++        throw DirectProcessError.sandboxUnavailable
++      }
++    }
++
++    private static func verifyAncestors(_ url: URL) throws {
++      var current = url
++      while true {
++        try verifyNoReparse(current)
++        let parent = current.deletingLastPathComponent()
++        if samePath(parent, current) { break }
++        current = parent
++      }
++    }
++
++    private static func normalized(_ url: URL) -> String {
++      url.standardizedFileURL.path.replacingOccurrences(of: "/", with: "\\")
++        .trimmingCharacters(in: CharacterSet(charactersIn: "\\")).lowercased()
++    }
++    private static func samePath(_ lhs: URL, _ rhs: URL) -> Bool {
++      normalized(lhs) == normalized(rhs)
++    }
++    private static func contains(_ root: URL, _ item: URL) -> Bool {
++      let base = normalized(root)
++      let candidate = normalized(item)
++      return candidate == base || candidate.hasPrefix(base + "\\")
++    }
++
++    private static func sidString(_ sid: PSID) throws -> String {
++      var value: LPWSTR?
++      guard ConvertSidToStringSidW(sid, &value), let value else {
++        throw DirectProcessError.sandboxUnavailable
++      }
++      defer { _ = LocalFree(value) }
++      return String(decodingCString: value, as: UTF16.self)
++    }
++
++    private static func currentUserSID() throws -> String {
++      var token: HANDLE?
++      guard OpenProcessToken(GetCurrentProcess(), DWORD(TOKEN_QUERY), &token), let token else {
++        throw DirectProcessError.sandboxUnavailable
++      }
++      defer { _ = CloseHandle(token) }
++      var size: DWORD = 0
++      _ = GetTokenInformation(token, TokenUser, nil, 0, &size)
++      guard size > 0 else { throw DirectProcessError.sandboxUnavailable }
++      let buffer = UnsafeMutableRawPointer.allocate(
++        byteCount: Int(size), alignment: MemoryLayout<TOKEN_USER>.alignment)
++      defer { buffer.deallocate() }
++      guard GetTokenInformation(token, TokenUser, buffer, size, &size),
++        let sid = buffer.assumingMemoryBound(to: TOKEN_USER.self).pointee.User.Sid,
++        IsValidSid(sid)
++      else { throw DirectProcessError.sandboxUnavailable }
++      return try sidString(sid)
++    }
++
++    private static func createProtectedDirectory(_ url: URL, containerSID: PSID) throws {
++      let user = try currentUserSID()
++      let container = try sidString(containerSID)
++      // No ALL APPLICATION PACKAGES, no capabilities, no source-tree grant.
++      let sddl = "D:P(A;OICI;GA;;;\(user))(A;OICI;GA;;;SY)(A;OICI;GRGX;;;\(container))"
++      var descriptor: PSECURITY_DESCRIPTOR?
++      let ok = sddl.withCString(encodedAs: UTF16.self) {
++        ConvertStringSecurityDescriptorToSecurityDescriptorW($0, DWORD(1), &descriptor, nil)
++      }
++      guard ok, let descriptor else { throw DirectProcessError.sandboxUnavailable }
++      defer { _ = LocalFree(descriptor) }
++      var sa = SECURITY_ATTRIBUTES()
++      sa.nLength = DWORD(MemoryLayout<SECURITY_ATTRIBUTES>.size)
++      sa.lpSecurityDescriptor = descriptor
++      sa.bInheritHandle = false
++      let created = url.path.withCString(encodedAs: UTF16.self) { CreateDirectoryW($0, &sa) }
++      guard created else { throw DirectProcessError.sandboxUnavailable }
++    }
++  }
++#endif
+diff --git a/Packages/BridgeCore/Package.swift b/Packages/BridgeCore/Package.swift
+--- a/Packages/BridgeCore/Package.swift
++++ b/Packages/BridgeCore/Package.swift
+@@ -374,6 +374,10 @@
+         .product(name: "Logging", package: "swift-log"),
+       ]
+     ),
++    .testTarget(
++      name: "BridgeWindowsDirectRuntimeTests",
++      dependencies: ["BridgeDirectCommand"]
++    ),
+     .target(
+       name: "BridgeIPC",
+       dependencies: ["BridgeAgentCore", "BridgeMCP"]
+diff --git a/Packages/BridgeCore/Tests/BridgeWindowsDirectRuntimeTests/BridgeWindowsDirectRuntimeTests.swift b/Packages/BridgeCore/Tests/BridgeWindowsDirectRuntimeTests/BridgeWindowsDirectRuntimeTests.swift
+new file mode 100644
+--- /dev/null
++++ b/Packages/BridgeCore/Tests/BridgeWindowsDirectRuntimeTests/BridgeWindowsDirectRuntimeTests.swift
+@@ -0,0 +1,85 @@
++#if os(Windows)
++import Foundation
++import XCTest
++import BridgeDirectCommand
++
++final class BridgeWindowsDirectRuntimeTests: XCTestCase {
++  final class Output: @unchecked Sendable {
++    private let lock = NSLock()
++    private var data = Data()
++    func append(_ chunk: Data) { lock.lock(); data.append(chunk); lock.unlock() }
++    func text() -> String {
++      lock.lock(); defer { lock.unlock() }
++      return String(decoding: data, as: UTF8.self)
++    }
++  }
++
++  private func trustedPython() throws -> String {
++    let env = ProcessInfo.processInfo.environment
++    guard let root = env["CODEX_BRIDGE_DIRECT_TRUSTED_PYTHON_ROOT"] else {
++      throw XCTSkip("Explicit CI runtime root not provided")
++    }
++    return URL(fileURLWithPath: root, isDirectory: true).appendingPathComponent("python.exe").path
++  }
++
++  func testIsolatedPythonSQLiteChildAndBoundary() throws {
++    let original = try trustedPython()
++    let base = FileManager.default.temporaryDirectory.appendingPathComponent(
++      "BridgePythonTest-\(UUID().uuidString)", isDirectory: true)
++    let work = base.appendingPathComponent("work", isDirectory: true)
++    try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
++    defer { try? FileManager.default.removeItem(at: base) }
++    try Data("synthetic".utf8).write(to: base.appendingPathComponent("protected.txt"))
++    let source = #"""
++import sys, sqlite3, subprocess
++from pathlib import Path
++work=Path.cwd()
++runtime=Path(sys.executable).parent
++print("RUNTIME="+str(runtime), flush=True)
++assert runtime.name.startswith("CodexBridge.DirectPython.")
++db=sqlite3.connect("fixture.sqlite")
++db.execute("create table t(v int)")
++db.execute("insert into t values (7)")
++db.commit()
++db.close()
++db=sqlite3.connect("fixture.sqlite")
++assert db.execute("select v from t").fetchone()==(7,)
++db.close()
++try:
++    (runtime/"unexpected_write.txt").write_text("fixture")
++except OSError:
++    print("RUNTIME_READ_ONLY",flush=True)
++else:
++    raise RuntimeError("runtime writable")
++try:
++    (work.parent/"protected.txt").read_text()
++except OSError:
++    print("OUTSIDE_DENIED",flush=True)
++else:
++    raise RuntimeError("outside fixture readable")
++result=subprocess.run([sys.executable,"-I","-B","-S","-c","import sqlite3; print(sqlite3.sqlite_version)"],capture_output=True,text=True,timeout=8)
++assert result.returncode==0, result.stderr
++print("SQLITE_CHILD_OK",flush=True)
++"""#
++    let output = Output()
++    let p = try WindowsAppContainerProcess(
++      argv: [original, "-I", "-B", "-S", "-c", source],
++      workingDirectory: work.path,
++      environment: DirectProcessLifetime.defaultEnvironment(),
++      onOutput: { output.append($0) })
++    defer { p.close() }
++    XCTAssertEqual(p.waitForExit(timeout: .seconds(45)), .exited(0))
++    p.drainRemainingOutput()
++    let text = output.text()
++    XCTAssertTrue(text.contains("RUNTIME_READ_ONLY"), text)
++    XCTAssertTrue(text.contains("OUTSIDE_DENIED"), text)
++    XCTAssertTrue(text.contains("SQLITE_CHILD_OK"), text)
++    XCTAssertTrue(FileManager.default.fileExists(atPath: work.appendingPathComponent("fixture.sqlite").path))
++    let line = try XCTUnwrap(text.split(whereSeparator: \.isNewline).first { $0.hasPrefix("RUNTIME=") })
++    let stage = String(line.dropFirst("RUNTIME=".count))
++    XCTAssertTrue(FileManager.default.fileExists(atPath: stage))
++    p.close()
++    XCTAssertFalse(FileManager.default.fileExists(atPath: stage))
++  }
++}
++#endif
