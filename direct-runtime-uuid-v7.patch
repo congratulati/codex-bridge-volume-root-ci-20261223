@@ -1,0 +1,86 @@
+--- a/Packages/BridgeCore/Sources/BridgeDirectCommand/WindowsDirectPythonRuntime.swift
++++ b/Packages/BridgeCore/Sources/BridgeDirectCommand/WindowsDirectPythonRuntime.swift
+@@ -40,7 +40,7 @@
+       }
+       let base = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true).standardizedFileURL
+       try verifyAncestors(base)
+-      let id = UUID()
++      let id = Foundation.UUID()
+       let stage = base.appendingPathComponent(stagePrefix + id.uuidString, isDirectory: true)
+       let root = stage.appendingPathComponent("runtime", isDirectory: true)
+       if let workingDirectory {
+@@ -153,7 +153,7 @@
+     }
+     deinit { close() }
+ 
+-    static func acquireLease(_ id: UUID) -> HANDLE? {
++    static func acquireLease(_ id: Foundation.UUID) -> HANDLE? {
+       let name = "Global\\CodexBridge.DirectPythonLease." + id.uuidString
+       let (handle, error) = name.withCString(encodedAs: UTF16.self) { value in
+         SetLastError(0)
+@@ -168,14 +168,14 @@
+       return handle
+     }
+ 
+-    private static func stageID(_ stage: URL) -> UUID? {
++    private static func stageID(_ stage: URL) -> Foundation.UUID? {
+       let name = stage.lastPathComponent
+-      guard name.hasPrefix(stagePrefix), let id = UUID(uuidString: String(name.dropFirst(stagePrefix.count))),
++      guard name.hasPrefix(stagePrefix), let id = Foundation.UUID(uuidString: String(name.dropFirst(stagePrefix.count))),
+         name == stagePrefix + id.uuidString else { return nil }
+       return id
+     }
+ 
+-    static func marker(_ id: UUID) -> Data {
++    static func marker(_ id: Foundation.UUID) -> Data {
+       Data(("CodexBridge.DirectPython.v2\\n" + id.uuidString + "\\n").utf8)
+     }
+ 
+@@ -190,7 +190,7 @@
+       }
+     }
+ 
+-    private static func removeOwnedStage(_ stage: URL, id: UUID) {
++    private static func removeOwnedStage(_ stage: URL, id: Foundation.UUID) {
+       let fm = FileManager.default
+       let ownership = stage.appendingPathComponent(markerName)
+       do {
+--- a/Packages/BridgeCore/Tests/BridgeWindowsDirectRuntimeTests/BridgeWindowsDirectRuntimeTests.swift
++++ b/Packages/BridgeCore/Tests/BridgeWindowsDirectRuntimeTests/BridgeWindowsDirectRuntimeTests.swift
+@@ -26,7 +26,7 @@
+   func testIsolatedPythonSQLiteChildAndBoundary() throws {
+     let original = try trustedPython()
+     let base = FileManager.default.temporaryDirectory.appendingPathComponent(
+-      "BridgePythonTest-\(UUID().uuidString)", isDirectory: true)
++      "BridgePythonTest-\(Foundation.UUID().uuidString)", isDirectory: true)
+     let work = base.appendingPathComponent("work", isDirectory: true)
+     try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+     defer { try? FileManager.default.removeItem(at: base) }
+@@ -86,10 +86,10 @@
+   }
+   func testRecoverySkipsActiveLeaseAndUnmarkedDirectories() throws {
+     let fm = FileManager.default
+-    let base = fm.temporaryDirectory.appendingPathComponent("BridgeLeaseTest-\(UUID().uuidString)", isDirectory: true)
++    let base = fm.temporaryDirectory.appendingPathComponent("BridgeLeaseTest-\(Foundation.UUID().uuidString)", isDirectory: true)
+     try fm.createDirectory(at: base, withIntermediateDirectories: false)
+     defer { try? fm.removeItem(at: base) }
+-    func fixture(_ id: UUID, marked: Bool) throws -> URL {
++    func fixture(_ id: Foundation.UUID, marked: Bool) throws -> URL {
+       let stage = base.appendingPathComponent(WindowsDirectPythonRuntime.stagePrefix + id.uuidString, isDirectory: true)
+       try fm.createDirectory(at: stage, withIntermediateDirectories: false)
+       if marked {
+@@ -97,11 +97,11 @@
+       }
+       return stage
+     }
+-    let running = UUID()
++    let running = Foundation.UUID()
+     let lease = try XCTUnwrap(WindowsDirectPythonRuntime.acquireLease(running))
+     let active = try fixture(running, marked: true)
+-    let orphan = try fixture(UUID(), marked: true)
+-    let unrelated = try fixture(UUID(), marked: false)
++    let orphan = try fixture(Foundation.UUID(), marked: true)
++    let unrelated = try fixture(Foundation.UUID(), marked: false)
+     WindowsDirectPythonRuntime.recoverAbandoned(in: base)
+     XCTAssertTrue(fm.fileExists(atPath: active.path))
+     XCTAssertFalse(fm.fileExists(atPath: orphan.path))

@@ -3,7 +3,7 @@ name: Windows Direct Python service acceptance and candidate build
   workflow_dispatch:
   push:
     branches: [direct-python-runtime-ci-20261230]
-    paths: ['direct-service-acceptance-v3.patch', 'direct-runtime-config-v4.patch', 'direct-runtime-cleanup-v5.patch', 'direct-service-restart-v6.patch', '.github/workflows/direct-python-service-acceptance.yml']
+    paths: ['direct-service-acceptance-v3.patch', 'direct-runtime-config-v4.patch', 'direct-runtime-cleanup-v5.patch', 'direct-service-restart-v6.patch', 'direct-runtime-uuid-v7.patch', '.github/workflows/direct-python-service-acceptance.yml']
 permissions:
   contents: read
 jobs:
@@ -78,6 +78,12 @@ jobs:
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         $additional=Join-Path $env:GITHUB_WORKSPACE 'ci-input\direct-service-restart-v6.patch'
         if ((Get-FileHash -LiteralPath $additional -Algorithm SHA256).Hash -ne '86DC4B4E1111D76FE20140C9B834FD7AA88EDB4E683B65A7C14D568F6883D139') { throw 'Restart acceptance patch hash mismatch' }
+        git -C $src apply --check $additional
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        git -C $src apply $additional
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $additional=Join-Path $env:GITHUB_WORKSPACE 'ci-input\direct-runtime-uuid-v7.patch'
+        if ((Get-FileHash -LiteralPath $additional -Algorithm SHA256).Hash -ne '683FA18F2FEFFCA44E4646A9ACE2F9B0C7621F98639E94E86754FA8DE29312B7') { throw 'UUID candidate hash mismatch' }
         git -C $src apply --check $additional
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         git -C $src apply $additional
