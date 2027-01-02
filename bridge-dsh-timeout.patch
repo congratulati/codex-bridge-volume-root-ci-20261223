@@ -1,0 +1,551 @@
+--- a/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/Resources/DSHDesktopConnector/transport.mjs
++++ b/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/Resources/DSHDesktopConnector/transport.mjs
+@@ -3,7 +3,32 @@
+ import { PROTOCOL, transcript, signText, verifyText, pairingCode, SignedFrames } from './protocol.mjs';
+ import { fault, wireError } from './errors.mjs';
+ 
+-export async function listenConnector({ identity, profileID, instanceID, pairing, dispatch, disconnected, reconnected }) {
++// A deadline may release the queue only for operations without late side effects.
++const boundedMethods = new Set(['pairing/state', 'models/list', 'models/defaults', 'project/sync', 'session/list']);
++export async function boundedDispatch(method, operation, { timeoutMs = 6500, signal } = {}) {
++  if (!boundedMethods.has(method)) return operation(undefined);
++  const controller = new AbortController();
++  let timer, abortListener;
++  const timeoutError = () => fault('native_read_deadline', 'Native read did not complete before its deadline');
++  const deadline = new Promise((_, reject) => {
++    const abort = () => { controller.abort(); reject(timeoutError()); };
++    timer = setTimeout(abort, timeoutMs);
++    abortListener = abort;
++    if (signal?.aborted) abort();
++    else signal?.addEventListener('abort', abort, { once: true });
++  });
++  try {
++    return await Promise.race([deadline, Promise.resolve().then(() => {
++      controller.signal.throwIfAborted();
++      return operation(controller.signal);
++    })]);
++  } finally {
++    clearTimeout(timer);
++    signal?.removeEventListener('abort', abortListener);
++  }
++}
++
++export async function listenConnector({ identity, profileID, instanceID, pairing, dispatch, disconnected, reconnected, diagnostic = () => {}, readTimeoutMs = 6500 }) {
+   const peers = new Set();
+   const server = net.createServer(socket => {
+     let buffer = '';
+@@ -12,20 +37,25 @@
+     let frames;
+     let authenticated = false;
+     let chain = Promise.resolve();
++    const lifetime = new AbortController();
+     const timeout = setTimeout(() => socket.destroy(), 10000);
+     socket.setEncoding('utf8');
+     const send = value => {
+       if (!socket.destroyed) socket.write(`${JSON.stringify(frames ? frames.pack(value) : value)}\n`);
+     };
+-    const peer = { get key() { return key; }, send, close: () => socket.destroy() };
++    const peer = { get key() { return key; }, get authenticated() { return authenticated; }, send, close: () => socket.destroy() };
+     peers.add(peer);
+     socket.on('close', () => {
+       clearTimeout(timeout);
++      lifetime.abort();
+       peers.delete(peer);
+-      if (authenticated) disconnected(key);
++      // A late close from an old socket must not cancel runs owned by a newer authenticated peer.
++      if (authenticated && ![...peers].some(other => other.authenticated && other.key === key)) disconnected(key);
+     });
+     socket.on('error', () => {});
+     async function receive(message) {
++      // A closed socket must never dispatch requests left in its old queue.
++      if (socket.destroyed) return;
+       if (!handshake) {
+         if (message.type !== 'hello' || message.protocol !== PROTOCOL) throw fault('invalid_handshake', 'Unsupported connector protocol');
+         if (Buffer.from(message.clientNonce ?? '', 'base64').length !== 32) throw fault('invalid_handshake', 'Invalid client nonce');
+@@ -48,8 +78,25 @@
+       try {
+         const allowed = pairing.isGranted(key);
+         if (!allowed && !['pairing/state', 'pairing/request', 'run/observe', 'run/cancel'].includes(request.method)) throw fault('pairing_required', 'Confirm pairing in DSH Desktop');
+-        const result = await dispatch(request.method, request.params ?? {}, { key, code: pairingCode(handshake), peer });
+-        send({ id: request.id, result });
++        const started = Date.now();
++        const tracked = boundedMethods.has(request.method) || ['run/start', 'run/cancel'].includes(request.method);
++        const trace = outcome => {
++          if (!tracked) return;
++          // Correlation only; never print request params, identities, prompts, or raw errors.
++          const id = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(request.id) ? request.id : 'non-uuid';
++          try { diagnostic({ method: request.method, requestID: id, outcome, elapsedMs: Date.now() - started }); } catch {}
++        };
++        trace('started');
++        try {
++          const result = await boundedDispatch(request.method, signal => dispatch(
++            request.method, request.params ?? {}, { key, code: pairingCode(handshake), peer, signal }
++          ), { timeoutMs: readTimeoutMs, signal: lifetime.signal });
++          trace('completed');
++          send({ id: request.id, result });
++        } catch (error) {
++          trace(error.code === 'native_read_deadline' ? 'deadline' : 'failed');
++          throw error;
++        }
+       } catch (error) {
+         send({ id: request.id, error: wireError(error) });
+       }
+--- a/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/Resources/DSHDesktopConnector/connector.mjs
++++ b/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/Resources/DSHDesktopConnector/connector.mjs
+@@ -33,13 +33,13 @@
+     if (method === 'models/list') return native.catalog();
+     if (method === 'models/defaults') return native.defaults();
+     if (method === 'models/set-defaults') return native.setDefaults(params);
+-    if (method === 'project/sync') return grants.sync(peer.key, params.projectPaths);
++    if (method === 'project/sync') return grants.sync(peer.key, params.projectPaths, peer.signal);
+     if (method === 'run/start') return runs.start(params, peer.key);
+     if (method === 'run/observe') return runs.observe(params, peer.key);
+     if (method === 'run/cancel') return runs.cancel(params, peer.key);
+     if (method === 'run/steer') return runs.steer(params, peer.key);
+     if (method === 'interaction/answer') return interactions.answer(params, peer.key);
+-    if (method === 'session/list') return { sessions: await native.list(await grants.require(peer.key, params.projectPath)) };
++    if (method === 'session/list') return { sessions: await native.list(await grants.require(peer.key, params.projectPath), peer.signal) };
+     if (['session/read', 'session/rename', 'session/open'].includes(method)) {
+       const { summary } = await grants.requireSession(peer.key, params.projectPath, text(params.sessionID, 'sessionID'), native);
+       if (method === 'session/read') return native.read(params.sessionID, params.offset, params.limit);
+@@ -49,7 +49,7 @@
+     }
+     throw fault('operation_unsupported', 'Unsupported Desktop Connector operation');
+   }
+-  const transport = await listenConnector({ identity: pairing.identity, profileID: pairing.profileID, instanceID, pairing, dispatch, disconnected: key => runs.disconnected(key), reconnected: key => runs.reconnected(key) });
++  const transport = await listenConnector({ identity: pairing.identity, profileID: pairing.profileID, instanceID, pairing, dispatch, disconnected: key => runs.disconnected(key), reconnected: key => runs.reconnected(key), diagnostic: event => ctx.logger.info('DSH Bridge RPC ' + JSON.stringify(event)) });
+   pairing.setRevoker(async key => { grants.revoke(key); await runs.cancelOwned(key); setTimeout(() => transport.revoke(key), 50); });
+   const descriptor = { protocol: PROTOCOL, host: '127.0.0.1', port: transport.port, profileID: pairing.profileID, instanceID, publicKey: pairing.identity.publicKey, pid: process.pid, executablePath: process.execPath, desktopVersion, connectorVersion: CONNECTOR_VERSION };
+   await writeFile(`${config.descriptorPath}.tmp`, JSON.stringify(descriptor), { mode: 0o600 });
+--- a/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/Resources/DSHDesktopConnector/project-grants.mjs
++++ b/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/Resources/DSHDesktopConnector/project-grants.mjs
+@@ -4,9 +4,11 @@
+ 
+ export class ProjectGrants {
+   constructor() { this.roots = new Map(); }
+-  async sync(key, projectPaths) {
++  async sync(key, projectPaths, signal) {
+     if (!Array.isArray(projectPaths)) throw fault('invalid_request', 'Expected projectPaths');
+     const roots = await Promise.all(projectPaths.map(value => realpath(text(value, 'project path'))));
++    // No late grant mutation can follow a bounded timeout or disconnect.
++    signal?.throwIfAborted();
+     this.roots.set(key, new Set(roots.map(value => this.canonical(value))));
+     return { projectPaths: roots };
+   }
+--- a/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/Resources/DSHDesktopConnector/native-services.mjs
++++ b/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/Resources/DSHDesktopConnector/native-services.mjs
+@@ -5,9 +5,16 @@
+ import { defaults, flattenCatalog, decodeModel, readModelCatalog, saveDefaults } from './models.mjs';
+ 
+ export class NativeServices {
+-  constructor(ctx) { this.ctx = ctx; this.historyWindows = new Map(); }
++  constructor(ctx) { this.ctx = ctx; this.historyWindows = new Map(); this.catalogInFlight = undefined; }
+   async catalog() {
+-    const catalog = await readModelCatalog(this.ctx);
++    // An uninterruptible provider catalog must not spawn many duplicate calls after deadlines.
++    if (!this.catalogInFlight) {
++      const work = Promise.resolve().then(() => readModelCatalog(this.ctx));
++      this.catalogInFlight = work;
++      work.then(() => { if (this.catalogInFlight === work) this.catalogInFlight = undefined; },
++        () => { if (this.catalogInFlight === work) this.catalogInFlight = undefined; });
++    }
++    const catalog = await this.catalogInFlight;
+     if (!catalog.groups.length && catalog.failures.length) throw fault('native_model_catalog_unavailable', catalog.failures.map(item => item.message).join('; '));
+     return { models: flattenCatalog(catalog), defaults: defaults(this.ctx.agentDefaultModel.currentSelection()) };
+   }
+@@ -17,13 +24,16 @@
+     const { items } = await this.ctx.sessionController.list({}, new AbortController().signal);
+     return items.find(item => item.sessionId === sessionID);
+   }
+-  async list(projectPath) {
+-    const { items } = await this.ctx.sessionController.list({}, new AbortController().signal);
++  async list(projectPath, signal = new AbortController().signal) {
++    signal.throwIfAborted();
++    const { items } = await this.ctx.sessionController.list({}, signal);
++    signal.throwIfAborted();
+     const canonical = value => process.platform === 'win32' ? path.normalize(value).toLowerCase() : path.normalize(value);
+     const mapped = await Promise.all(items.map(async item => {
+       if (!item.cwd) return undefined;
+       try { return canonical(await realpath(item.cwd)) === canonical(projectPath) ? item : undefined; } catch { return undefined; }
+     }));
++    signal.throwIfAborted();
+     return mapped.filter(Boolean).map(item => ({
+       sessionID: item.sessionId, cwd: item.cwd, title: item.projections?.values?.title ?? item.projections?.title?.title ?? item.projections?.title ?? 'DSH �Ự',
+       updatedAt: new Date(item.updatedAt).toISOString(), status: item.running ? 'running' : 'idle',
+--- a/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/DeepSeekHarnessDesktopClient.swift
++++ b/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/DeepSeekHarnessDesktopClient.swift
+@@ -94,6 +94,7 @@
+     -> ACPJSONValue
+   {
+     guard !closed else { throw AgentRuntimeError.processUnavailable }
++    try Task.checkCancellation()
+     let id = UUID().uuidString
+     let payload: ACPJSONValue = .object([
+       "id": .string(id), "method": .string(method), "params": .object(params),
+@@ -109,22 +110,40 @@
+         let previous = writeTask
+         writeTask = Task {
+           await previous?.value
+-          do { try await transport.send(frame) } catch { failRequest(id, error: error) }
++          guard !closed, pending[id] != nil else { return }
++          do { try await transport.send(frame) } catch {
++            await abandonRequest(id, method: method, error: error)
++          }
+         }
+         Task {
+           try? await Task.sleep(for: timeout)
+-          failRequest(id, error: AgentRuntimeError.timedOut)
++          await abandonRequest(id, method: method, error: AgentRuntimeError.timedOut)
+         }
+       }
+     } onCancel: {
+-      Task { await self.failRequest(id, error: CancellationError()) }
++      Task { await self.abandonRequest(id, method: method, error: CancellationError()) }
+     }
+   }
+ 
+   public func close() async {
++    await invalidate(AgentRuntimeError.processUnavailable)
++  }
++
++  private func abandonRequest(_ id: String, method: String, error: any Error) async {
++    guard !closed, pending[id] != nil else { return }
++    // A timeout/cancellation means an unknown result for mutations. Never resend here.
++    // Closing the old signed stream prevents queued/late responses from crossing clients.
++    FileHandle.standardError.write(Data("DSH Bridge RPC abandoned method=\(method) id=\(id)\n".utf8))
++    failRequest(id, error: error)
++    await invalidate(AgentRuntimeError.processUnavailable)
++  }
++
++  private func invalidate(_ error: any Error) async {
++    guard !closed else { return }
++    failAll(error)
+     readTask?.cancel()
++    writeTask?.cancel()
+     await transport.close()
+-    failAll(AgentRuntimeError.processUnavailable)
+   }
+ 
+   private func startReading() {
+@@ -134,11 +153,12 @@
+           let bytes = try await transport.receive()
+           try await self?.received(bytes)
+         }
+-      } catch { await self?.failAll(error) }
++      } catch { await self?.invalidate(error) }
+     }
+   }
+ 
+   private func received(_ bytes: Data) throws {
++    guard !closed else { return }
+     let frame = try JSONDecoder().decode(ACPJSONValue.self, from: bytes)
+     let payload = try DesktopSigning.payload(
+       frame, expectedSequence: receivedSequence + 1,
+--- a/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/DSHDesktopRuntimeResources.swift
++++ b/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/DSHDesktopRuntimeResources.swift
+@@ -5,7 +5,7 @@
+ public enum DSHDesktopRuntimeResources {
+   public static let expectedDigests: [String: String] = [
+     "client.js": "0fd454ad94dd8fff9f620194ae0faee3c9820d29c2e9a2cb80e4a9ce9e3fc6fe",
+-    "connector.mjs": "4832c6d373f33e325b1bf0d7a8db7d1a7ada3592348dcd082fc1a9185480896c",
++    "connector.mjs": "69ca373fb237040023317b09d56e71f0fa81804cb1806785aa1dc840f141e3b7",
+     "cordis.patch.yml": "f7c67c2ac62cc239943a304acace76340cbcb7da843591af1a8678257e1a06af",
+     "errors.mjs": "02c837f0a83d4d709d50bf13613ff451768692226f1da631af8714b55847d6bf",
+     "event-mapping.mjs": "6e1eb2afe4fdaf98f85a91329c7241a4fca417efae39ce0da7948af092a89e3b",
+@@ -14,15 +14,15 @@
+     "index.mjs": "dc4716100155a351e23b5f366d958a57e0ba3e64eec497db31729dd72b8cb4f0",
+     "interactions.mjs": "2dd09c21854376e1a3ea58c8167d02e690f5683a3c76fe64bffbefc49a399938",
+     "models.mjs": "b3a6faeae700ec5dbeb46d7470766d4243271442a93a3ba5d2d6152dfb188c27",
+-    "native-services.mjs": "a2cccda5737043035f194f35fc02904ceb4862c4cc7279d5a9bf51f44f6f977c",
++    "native-services.mjs": "df9771be33cbd6e5819ec47c83fc6930ddfc2c610e285755c38b633d136aad1e",
+     "package.json": "cc89d6d4b274f78a79a69a9e22b6054b164cbf441636e03a62d02878b6735ee4",
+     "pairing.mjs": "fce6f74cfd9bc9e22666203d296877040eaf34f870234759ef9a1fa2ea869d65",
+-    "project-grants.mjs": "8a0005aabba2506a723c86ce2cefa6582b15f96ae395f77ad22161845b036a87",
++    "project-grants.mjs": "454f1da813c1358f48e281262296f79ebcdc00e7e930ce718a63466fd44b942e",
+     "progress.mjs": "f595d2501decf58927a21b14efc20a11289f2a26dc968e292e5ea55c2c60ddfd",
+     "protocol.mjs": "79a2232644aaf3c4719559288566f9c468b0ff1189d0a2c394f0d3321d693b14",
+     "run-store.mjs": "0ed133151ac80f34f25e36a1979e46c72a3beadd3bf30b15f8ecf9a556cbb678",
+     "runs.mjs": "43a2ad22b69ee0a3e8f0b386448a172c8705f2f2f3f804339e556983aeddca89",
+-    "transport.mjs": "539f659754e1095cd3f93fe978525ab20991b5e4cc1fe853af8fc22d5699f276",
++    "transport.mjs": "8358c19e5500b2f9e34ca08cc5711470e62b57b53759783a6ceed39f02bf8cf2",
+     "ui-channel.mjs": "746a37b93bb5c9c54057954873f4731a6568fbd5be6e9ea0afa3948c4b306ee3",
+   ]
+ 
+--- /dev/null
++++ b/Packages/BridgeCore/Tests/BridgeConnectorRegressionTests/native-rpc-deadline.test.mjs
+@@ -0,0 +1,134 @@
++import assert from 'node:assert/strict';
++import test from 'node:test';
++import net from 'node:net';
++import { once } from 'node:events';
++import { createInterface } from 'node:readline';
++import { randomBytes, randomUUID } from 'node:crypto';
++import { mkdtemp, rmdir } from 'node:fs/promises';
++import os from 'node:os';
++import path from 'node:path';
++import { pathToFileURL } from 'node:url';
++const connector = process.env.BRIDGE_DSH_CONNECTOR_FIXTURE
++  ? pathToFileURL(process.env.BRIDGE_DSH_CONNECTOR_FIXTURE + path.sep)
++  : new URL('../../Sources/BridgeDeepSeekHarnessDesktop/Resources/DSHDesktopConnector/', import.meta.url);
++const { listenConnector, boundedDispatch } = await import(new URL('transport.mjs', connector));
++const { identity, PROTOCOL, transcript, signText, SignedFrames } = await import(new URL('protocol.mjs', connector));
++const { ProjectGrants } = await import(new URL('project-grants.mjs', connector));
++const { NativeServices } = await import(new URL('native-services.mjs', connector));
++const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
++function deferred() {
++  let resolve, reject;
++  const promise = new Promise((ok, no) => { resolve = ok; reject = no; });
++  return { promise, resolve, reject };
++}
++async function fixture(dispatch) {
++  const serverIdentity = identity(), clientIdentity = identity();
++  const traces = [], sockets = [], disconnects = [];
++  const server = await listenConnector({ identity: serverIdentity, profileID: 'fixture-profile',
++    instanceID: 'fixture-instance', pairing: { isGranted: key => key === clientIdentity.publicKey },
++    dispatch, disconnected: key => disconnects.push(key), reconnected() {}, diagnostic: e => traces.push(e),
++    readTimeoutMs: 40 });
++  return {
++    traces, disconnects,
++    async connect() {
++      const socket = net.createConnection({ host: '127.0.0.1', port: server.port });
++      sockets.push(socket);
++      socket.on('error', () => {});
++      const lines = createInterface({ input: socket })[Symbol.asyncIterator]();
++      await once(socket, 'connect');
++      const send = value => socket.write(JSON.stringify(value) + '\n');
++      const clientNonce = randomBytes(32).toString('base64');
++      send({ type:'hello', protocol: PROTOCOL, publicKey: clientIdentity.publicKey, clientNonce });
++      const challenge = JSON.parse((await lines.next()).value);
++      const handshake = transcript(clientIdentity.publicKey, serverIdentity.publicKey,
++        clientNonce, challenge.serverNonce, 'fixture-profile', 'fixture-instance');
++      send({ type: 'auth', signature: signText(clientIdentity.privateKey, handshake) });
++      const frames = new SignedFrames(clientIdentity, serverIdentity.publicKey, handshake, 'client');
++      let pending;
++      return {
++        socket,
++        send(method, params = {}) {
++          const id = randomUUID();send(frames.pack({ id, method, params }));return id;
++        },
++        next() {
++          if (!pending) pending = lines.next().then(item => item.done ? null : frames.unpack(JSON.parse(item.value)));
++          return pending;
++        },
++        async read() { const value = await this.next(); pending = undefined; return value; },
++      };
++    },
++    async close() { for (const socket of sockets) socket.destroy(); await server.close(); }
++  };
++}
++test('stalled catalog releases serial stream; late read never returns or contaminates next RPC', async () => {
++  const stalled = deferred(), started = deferred();let aborted = false;
++  const f = await fixture(async (method, _params, peer) => {
++    if (method === 'models/list') {
++      peer.signal?.addEventListener('abort', () => { aborted = true; }, { once: true });
++      started.resolve();return stalled.promise;
++    }
++    return { method };
++  });
++  try {
++    const c = await f.connect();
++    const catalog = c.send('models/list', { confidential: 'fixture-no-log' });
++    await started.promise;
++    const listing = c.send('session/list'), pairing = c.send('pairing/state');
++    const a = await c.read();assert.equal(a.id,catalog);assert.equal(a.error.code,'native_read_deadline');
++    assert.equal(aborted,true);
++    const b = await c.read();assert.deepEqual(b,{id:listing,result:{method:'session/list'}});
++    const d = await c.read();assert.deepEqual(d,{id:pairing,result:{method:'pairing/state'}});
++    stalled.resolve({late:true});
++    await sleep(20);
++    const final = c.send('pairing/state');assert.equal((await c.read()).id,final);
++    assert(f.traces.some(x => x.requestID===catalog && x.outcome==='deadline'));
++    assert(!JSON.stringify(f.traces).includes('fixture-no-log'));
++  } finally { stalled.resolve({});await f.close(); }
++});
++test('mutation not deadline-raced or replayed; queued old-socket work never dispatched', async () => {
++ const blocked=deferred(), entered=deferred();const calls=[];
++ const f=await fixture(async(method) => {
++   calls.push(method);
++   if(method==='run/start'){entered.resolve();return blocked.promise;}
++   return {method};
++ });
++ try {
++   const c=await f.connect();c.send('run/start');await entered.promise;
++   c.send('run/cancel');
++   await sleep(80);
++   assert.deepEqual(calls,['run/start']);
++   assert(!f.traces.some(x=>x.outcome==='deadline'));
++   const fresh=await f.connect(), id=fresh.send('pairing/state');assert.equal((await fresh.read()).id,id);
++   c.socket.destroy();await once(c.socket,'close');await sleep(20);
++   assert.equal(f.disconnects.length,0,'old close must not disconnect authenticated replacement');
++   blocked.resolve({submitted:true});await sleep(30);
++   assert.deepEqual(calls,['run/start','pairing/state']);
++   const next=fresh.send('session/list');assert.equal((await fresh.read()).id,next);
++ } finally {blocked.resolve({});await f.close();}
++});
++test('bounded project/sync abort prevents late grant updates', async () => {
++ const a=await mkdtemp(path.join(os.tmpdir(),'dsh-grant-a-'));
++ const b=await mkdtemp(path.join(os.tmpdir(),'dsh-grant-b-'));
++ try{
++   const grants=new ProjectGrants();await grants.sync('fixture',[a]);
++   const gate=deferred();let late;
++   await assert.rejects(boundedDispatch('project/sync',signal=>{
++     late=gate.promise.then(()=>grants.sync('fixture',[b],signal));return late;
++   },{timeoutMs:20}),{code:'native_read_deadline'});
++   gate.resolve();await assert.rejects(late);
++   await grants.require('fixture',a);
++   await assert.rejects(grants.require('fixture',b),{code:'project_not_authorized'});
++ }finally{await rmdir(a);await rmdir(b);}
++});
++test('native session listing propagates cancellation; catalog request is coalesced and reset upon completion',async()=>{
++ const catalog=deferred();let catalogCalls=0, captured;
++ const native=new NativeServices({ sessionController:{
++   modelCatalog(){catalogCalls++;return catalog.promise;},
++   list(_params,signal){captured=signal;return new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}));}
++ }, agentDefaultModel:{currentSelection:()=>({provider:'fixture',model:'fixture'})}});
++ await assert.rejects(boundedDispatch('session/list',signal=>native.list('fixture',signal),{timeoutMs:20}),{code:'native_read_deadline'});
++ assert(captured.aborted);
++ const first=native.catalog(), second=native.catalog();await sleep(0);assert.equal(catalogCalls,1);
++ catalog.resolve({groups:[],failures:[]});await Promise.all([first,second]);
++ await native.catalog();assert.equal(catalogCalls,2);
++});
+--- a/Packages/BridgeCore/Package.swift
++++ b/Packages/BridgeCore/Package.swift
+@@ -376,7 +376,7 @@
+     ),
+     .testTarget(
+       name: "BridgeWindowsDirectRuntimeTests",
+-      dependencies: ["BridgeDirectCommand", "BridgeCodexRPC", "BridgeMCP", "BridgeSecurity", "BridgeServiceCore", "BridgeServiceHost"]
++      dependencies: ["BridgeDirectCommand", "BridgeCodexRPC", "BridgeMCP", "BridgeSecurity", "BridgeServiceCore", "BridgeServiceHost", "BridgeACP", "BridgeAgentCore", "BridgeDeepSeekHarnessDesktop"]
+     ),
+     .target(
+       name: "BridgeIPC",
+--- /dev/null
++++ b/Packages/BridgeCore/Tests/BridgeWindowsDirectRuntimeTests/BridgeDSHDeadlineTests.swift
+@@ -0,0 +1,127 @@
++import BridgeACP
++import BridgeAgentCore
++@testable import BridgeDeepSeekHarnessDesktop
++import Foundation
++import XCTest
++
++private actor FixtureDSHTransport: DeepSeekHarnessDesktopTransport {
++  private let signing: DesktopSigning
++  private let instanceID: String
++  private var transcriptHash = ""
++  private var serverSequence: Int64 = 0
++  private var queue: [Data] = []
++  private var waiter: CheckedContinuation<Data, any Error>?
++  private var closed = false
++  private var methods: [String] = []
++
++  init(seed: Data, instanceID: String) throws {
++    signing = try DesktopSigning(identity: seed)
++    self.instanceID = instanceID
++  }
++
++  func descriptor() throws -> DeepSeekHarnessDesktopDescriptor {
++    let value: [String: Any] = [
++      "protocol": DesktopSigning.protocolRevision, "host": "127.0.0.1", "port": 1,
++      "profileID": "fixture-profile", "instanceID": instanceID,
++      "publicKey": signing.publicKey, "pid": 2, "executablePath": "fixture",
++      "desktopVersion": "fixture", "connectorVersion": "fixture",
++    ]
++    return try JSONDecoder().decode(
++      DeepSeekHarnessDesktopDescriptor.self, from: JSONSerialization.data(withJSONObject: value))
++  }
++
++  func send(_ data: Data) async throws {
++    guard !closed else { throw AgentRuntimeError.processUnavailable }
++    let frame = try JSONDecoder().decode(ACPJSONValue.self, from: data)
++    if frame["type"]?.stringValue == "hello" {
++      let nonce = Data(repeating: 7, count: 32).base64EncodedString()
++      let clientKey = try XCTUnwrap(frame["publicKey"]?.stringValue)
++      let clientNonce = try XCTUnwrap(frame["clientNonce"]?.stringValue)
++      let transcript = DesktopSigning.transcript(
++        clientKey: clientKey, serverKey: signing.publicKey, clientNonce: clientNonce,
++        serverNonce: nonce, profileID: "fixture-profile", instanceID: instanceID)
++      transcriptHash = DesktopSigning.digest(transcript)
++      try emit(.object([
++        "type": .string("challenge"), "protocol": .string(DesktopSigning.protocolRevision),
++        "publicKey": .string(signing.publicKey), "clientNonce": .string(clientNonce),
++        "serverNonce": .string(nonce), "profileID": .string("fixture-profile"),
++        "instanceID": .string(instanceID), "signature": .string(try signing.signature(transcript)),
++      ]))
++      return
++    }
++    if frame["type"]?.stringValue == "auth" { return }
++    let encoded = try XCTUnwrap(frame["payload"]?.stringValue)
++    let request = try JSONDecoder().decode(ACPJSONValue.self, from: XCTUnwrap(Data(base64Encoded: encoded)))
++    let method = try XCTUnwrap(request["method"]?.stringValue)
++    methods.append(method)
++    guard method == "pairing/state" else { return } // simulate no response, including unknown mutation
++    let value: ACPJSONValue = .object([
++      "id": try XCTUnwrap(request["id"]), "result": .object(["paired": .bool(true)]),
++    ])
++    serverSequence += 1
++    let payload = try value.encodedData().base64EncodedString()
++    let signature = try signing.signature(DesktopSigning.frameData(
++      transcriptHash: transcriptHash, direction: "server", sequence: serverSequence, payload: payload))
++    try emit(.object([
++      "type": .string("frame"), "direction": .string("server"), "sequence": .integer(serverSequence),
++      "payload": .string(payload), "signature": .string(signature),
++    ]))
++  }
++
++  private func emit(_ value: ACPJSONValue) throws {
++    let data = try value.encodedData()
++    if let waiter {
++      self.waiter = nil
++      waiter.resume(returning: data)
++    } else { queue.append(data) }
++  }
++
++  func receive() async throws -> Data {
++    if !queue.isEmpty { return queue.removeFirst() }
++    if closed { throw AgentRuntimeError.processUnavailable }
++    return try await withCheckedThrowingContinuation { waiter = $0 }
++  }
++
++  func close() async {
++    closed = true
++    let value = waiter
++    waiter = nil
++    value?.resume(throwing: AgentRuntimeError.processUnavailable)
++  }
++
++  func sentMethods() -> [String] { methods }
++}
++
++final class BridgeDSHDeadlineTests: XCTestCase {
++  func testTimeoutInvalidatesSignedClientNoMutationReplayAndFreshClientWorks() async throws {
++    let seed = Data(repeating: 1, count: 32)
++    let first = try FixtureDSHTransport(seed: seed, instanceID: "old")
++    let descriptor = try await first.descriptor()
++    let client = try await DeepSeekHarnessDesktopClient.connect(
++      descriptor: descriptor, identity: Data(repeating: 2, count: 32),
++      trust: nil, timeout: .milliseconds(100), transportFactory: { _ in first })
++    do {
++      _ = try await client.call("run/start")
++      XCTFail("Response was not returned")
++    } catch {}
++    let stillOpen = await client.isOpen
++    XCTAssertFalse(stillOpen)
++    let calls = await first.sentMethods()
++    XCTAssertEqual(calls, ["run/start"])
++    do {
++      _ = try await client.call("pairing/state")
++      XCTFail("Old client accepted new request")
++    } catch {}
++    let after = await first.sentMethods()
++    XCTAssertEqual(after, ["run/start"])
++
++    let fresh = try FixtureDSHTransport(seed: seed, instanceID: "new")
++    let newDescriptor = try await fresh.descriptor()
++    let next = try await DeepSeekHarnessDesktopClient.connect(
++      descriptor: newDescriptor, identity: Data(repeating: 2, count: 32),
++      trust: nil, timeout: .seconds(2), transportFactory: { _ in fresh })
++    let value = try await next.call("pairing/state")
++    XCTAssertEqual(value["paired"]?.boolValue, true)
++    await next.close()
++  }
++}
