@@ -170,7 +170,7 @@
      }));
 +    signal.throwIfAborted();
      return mapped.filter(Boolean).map(item => ({
-       sessionID: item.sessionId, cwd: item.cwd, title: item.projections?.values?.title ?? item.projections?.title?.title ?? item.projections?.title ?? 'DSH �Ự',
+       sessionID: item.sessionId, cwd: item.cwd, title: item.projections?.values?.title ?? item.projections?.title?.title ?? item.projections?.title ?? 'DSH 会话',
        updatedAt: new Date(item.updatedAt).toISOString(), status: item.running ? 'running' : 'idle',
 --- a/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/DeepSeekHarnessDesktopClient.swift
 +++ b/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/DeepSeekHarnessDesktopClient.swift
