@@ -114,6 +114,16 @@ jobs:
         }
         $resources = Join-Path $resourceParent 'Resources\DSHDesktopConnector'
         Assert-ConnectorFingerprint $resources 'c816e9c3d6797a9facbada14791dfb5a1beb99f1e291cae4666ae5c811db4a2d'
+        # Windows checkout can use CRLF for this one Swift source while the patch has LF context.
+        # Normalize only that known source, without changing any connector resource bytes.
+        $digestSource = Join-Path $resourceParent 'DSHDesktopRuntimeResources.swift'
+        $utf8 = [Text.UTF8Encoding]::new($false, $true)
+        $digestText = $utf8.GetString([IO.File]::ReadAllBytes($digestSource))
+        $normalizedDigestText = $digestText.Replace("`r`n", "`n")
+        if ($normalizedDigestText.Contains("`r")) { throw 'Unexpected Swift line ending' }
+        $normalizedDigestHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($utf8.GetBytes($normalizedDigestText))).ToLowerInvariant()
+        if ($normalizedDigestHash -ne '0f298bc5cf7503d542bf62d473e371ad07adcc8b04e13437947c08e6acce42a3') { throw 'Swift digest source baseline mismatch' }
+        if ($digestText -cne $normalizedDigestText) { [IO.File]::WriteAllText($digestSource, $normalizedDigestText, $utf8); Write-Host 'Normalized verified Swift digest source CRLF to LF' }
         git -C $src -c core.autocrlf=false -c core.eol=lf apply --check $groupPatch
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         git -C $src -c core.autocrlf=false -c core.eol=lf apply $groupPatch
