@@ -1,0 +1,115 @@
+--- a/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/Resources/DSHDesktopConnector/native-services.mjs
++++ b/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/Resources/DSHDesktopConnector/native-services.mjs
+@@ -73,9 +73,31 @@
+     return { sessionID, cwd: window.header.cwd, messages, ...(page.hasMore && firstSeq !== undefined ? { nextOffset: firstSeq + 1 } : {}) };
+   }
+   async create(root) {
+-    const workspace = await this.ctx.workspaceController.create({ path: root });
+-    const workspaceID = workspace.workspace?.id ?? workspace.id;
+-    return this.ctx.sessionController.create(workspaceID ? { workspaceId: workspaceID } : { cwd: root });
++    const canonical = value => process.platform === 'win32' ? path.normalize(value).toLowerCase() : path.normalize(value);
++    const expectedPath = canonical(await realpath(root));
++    // Current DSH allows several workspaces to own the same path. Never guess.
++    const registry = this.ctx.workspaceRegistry;
++    const existing = typeof registry?.findByMainDirectory === 'function'
++      ? await registry.findByMainDirectory(root) : undefined;
++    if (existing && existing.length > 1) {
++      throw fault('native_workspace_ambiguous', 'Multiple native workspaces match this project; select one before creating a session');
++    }
++    const result = await this.ctx.workspaceController.create({ path: root });
++    const workspace = result?.workspace ?? result;
++    const workspaceID = workspace?.workspaceId ?? workspace?.id;
++    if (typeof workspaceID !== 'string' || !workspaceID.trim()
++        || (workspace.workspaceId && workspace.id && workspace.workspaceId !== workspace.id)) {
++      throw fault('native_workspace_identity_missing', 'Native workspace response has no unambiguous workspace identity');
++    }
++    if (existing?.length === 1 && (existing[0].id ?? existing[0].workspaceId) !== workspaceID) {
++      throw fault('native_workspace_mismatch', 'Native workspace identity changed during project resolution');
++    }
++    if (typeof workspace.path !== 'string' || !workspace.path.trim()
++        || canonical(await realpath(workspace.path).catch(() => '')) !== expectedPath) {
++      throw fault('native_workspace_mismatch', 'Native workspace path differs from the authorized project root');
++    }
++    // A cwd-only session is intentionally ungrouped in DSH 0.4; never use that fallback.
++    return this.ctx.sessionController.create({ workspaceId: workspaceID });
+   }
+   async resume(sessionID) {
+     const result = await this.ctx.sessionController.resolveAgent(sessionID);
+--- a/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/Resources/DSHDesktopConnector/index.mjs
++++ b/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/Resources/DSHDesktopConnector/index.mjs
+@@ -2,7 +2,7 @@
+ import { Service } from '@deepseek-ai/cordis';
+ import { createConnector } from './connector.mjs';
+ 
+-export const inject = ['credentials', 'sessionController', 'workspaceController', 'agentDefaultModel', 'agents', 'llm', 'connection', 'profileContext'];
++export const inject = ['credentials', 'sessionController', 'workspaceController', 'workspaceRegistry', 'agentDefaultModel', 'agents', 'llm', 'connection', 'profileContext'];
+ export const Config = z.object({ descriptorPath: z.string().required() });
+ export async function apply(ctx, config) {
+   const connector = await createConnector(ctx, config);
+--- a/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/DSHDesktopRuntimeResources.swift
++++ b/Packages/BridgeCore/Sources/BridgeDeepSeekHarnessDesktop/DSHDesktopRuntimeResources.swift
+@@ -11,10 +11,10 @@
+     "event-mapping.mjs": "6e1eb2afe4fdaf98f85a91329c7241a4fca417efae39ce0da7948af092a89e3b",
+     "history.mjs": "b3d599a4692bc277c99e250c684aa80ecbc5a47c407626627191b78cfc750007",
+     "host-version.mjs": "49c72bfd8c24a7809c365382817b7c49b985a10bbdf6675c7bc3494072c1fe6f",
+-    "index.mjs": "ed634199580283960fe51649eb26adc7145836e3cb340a82f45301f94ce4429c",
++    "index.mjs": "dc4716100155a351e23b5f366d958a57e0ba3e64eec497db31729dd72b8cb4f0",
+     "interactions.mjs": "2dd09c21854376e1a3ea58c8167d02e690f5683a3c76fe64bffbefc49a399938",
+     "models.mjs": "b3a6faeae700ec5dbeb46d7470766d4243271442a93a3ba5d2d6152dfb188c27",
+-    "native-services.mjs": "85730cda2da24c0eca0208f4d4117843d1e1a9363b6d2911df1c0ff365e24db2",
++    "native-services.mjs": "a2cccda5737043035f194f35fc02904ceb4862c4cc7279d5a9bf51f44f6f977c",
+     "package.json": "cc89d6d4b274f78a79a69a9e22b6054b164cbf441636e03a62d02878b6735ee4",
+     "pairing.mjs": "fce6f74cfd9bc9e22666203d296877040eaf34f870234759ef9a1fa2ea869d65",
+     "project-grants.mjs": "8a0005aabba2506a723c86ce2cefa6582b15f96ae395f77ad22161845b036a87",
+--- /dev/null
++++ b/Packages/BridgeCore/Tests/BridgeConnectorRegressionTests/native-workspace-grouping.test.mjs
+@@ -0,0 +1,49 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { realpathSync } from 'node:fs';
++import path from 'node:path';
++import { fileURLToPath } from 'node:url';
++import { NativeServices as Fixed } from '../../Sources/BridgeDeepSeekHarnessDesktop/Resources/DSHDesktopConnector/native-services.mjs';
++const root=realpathSync(path.dirname(fileURLToPath(import.meta.url)));
++const shape=(workspaceId='group-1', dir=root)=>({workspace:{workspaceId,path:dir},created:false});
++function fixture(result=shape(), existing=[{id:'group-1'}], cls=Fixed){
++  const workspaceCalls=[], sessionCalls=[];
++  const ctx={workspaceController:{create:async args=>{workspaceCalls.push(args);return result;}},sessionController:{create:async args=>{sessionCalls.push(args);return {sessionId:`session-${sessionCalls.length}`};}}};
++  if(existing!==undefined)ctx.workspaceRegistry={findByMainDirectory:async()=>existing};
++  return {native:new cls(ctx), workspaceCalls,sessionCalls};
++}
++
++test('actual patched modern workspaceId and legacy nested id both group',async()=>{
++  for(const result of [shape(),{workspace:{id:'group-1',path:root}}, {id:'group-1',path:root}, {workspaceId:'group-1',path:root}]){
++    const f=fixture(result); await f.native.create(root); assert.deepEqual(f.workspaceCalls,[{path:root}]); assert.deepEqual(f.sessionCalls,[{workspaceId:'group-1'}]);
++  }
++});
++test('new workspace then existing workspace share group across two distinct sessions',async()=>{
++  let call=0; const sessionCalls=[];
++  const native=new Fixed({workspaceRegistry:{findByMainDirectory:async()=>call===0?[]:[{id:'new-group'}]},workspaceController:{create:async()=>({workspace:{workspaceId:'new-group',path:root},created:++call===1})},sessionController:{create:async args=>{sessionCalls.push(args);return {sessionId:`s${sessionCalls.length}`};}}});
++  assert.deepEqual(await native.create(root),{sessionId:'s1'}); assert.deepEqual(await native.create(root),{sessionId:'s2'});
++  assert.deepEqual(sessionCalls,[{workspaceId:'new-group'},{workspaceId:'new-group'}]);
++});
++test('legacy host without findByMainDirectory still requires real workspace id and path',async()=>{
++  const f=fixture({workspace:{id:'group-1',path:root}},undefined); delete f.native.ctx.workspaceRegistry;
++  await f.native.create(root); assert.deepEqual(f.sessionCalls,[{workspaceId:'group-1'}]);
++});
++test('ambiguous existing workspaces reject before creation',async()=>{
++  const f=fixture(shape(),[{id:'group-1'},{id:'group-2'}]); await assert.rejects(()=>f.native.create(root),{code:'native_workspace_ambiguous'}); assert.equal(f.workspaceCalls.length,0); assert.equal(f.sessionCalls.length,0);
++});
++test('missing or conflicting identity never falls back to cwd',async()=>{
++  for(const result of [null,{workspace:{path:root}},{workspace:{workspaceId:'',path:root}},{workspace:{workspaceId:'group-1',id:'other',path:root}}]){
++    const f=fixture(result); await assert.rejects(()=>f.native.create(root),{code:'native_workspace_identity_missing'}); assert.equal(f.sessionCalls.length,0);
++  }
++});
++test('workspace identity drift is refused',async()=>{
++  const f=fixture(shape('other')); await assert.rejects(()=>f.native.create(root),{code:'native_workspace_mismatch'}); assert.equal(f.sessionCalls.length,0);
++});
++test('mismatched, absent, or nonexistent native workspace path is refused',async()=>{
++  for(const result of [shape('group-1',path.dirname(root)),{workspace:{workspaceId:'group-1'}},shape('group-1',path.join(root,'not-a-real-directory-ARW-test'))]){
++    const f=fixture(result); await assert.rejects(()=>f.native.create(root),{code:'native_workspace_mismatch'}); assert.equal(f.sessionCalls.length,0);
++  }
++});
++test('canonical equivalent path accepted but never passed as cwd',async()=>{
++  const f=fixture(shape('group-1',root+path.sep+'.')); await f.native.create(root);assert.deepEqual(f.sessionCalls,[{workspaceId:'group-1'}]);
++});
